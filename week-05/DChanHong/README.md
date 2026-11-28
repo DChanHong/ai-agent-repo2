@@ -38,8 +38,8 @@
 
 ## API 공식 문서
 
-- **한국투자증권(KIS) Open API**를 사용해 국내 공모주의 청약 일정과 상장일 시가·종가를 조회합니다. [서비스 신청·인증 안내](https://apiportal.koreainvestment.com/about-howto) · [공모주 청약 일정 공식 예제](https://github.com/koreainvestment/open-trading-api/blob/main/examples_llm/domestic_stock/ksdinfo_pub_offer/ksdinfo_pub_offer.py) · [국내주식 일별 시세 공식 예제](https://github.com/koreainvestment/open-trading-api/blob/main/examples_llm/domestic_stock/inquire_daily_itemchartprice/inquire_daily_itemchartprice.py)
-- **OpenAI Agents SDK**로 모델에 도구를 등록하고, 모델이 도구 결과를 받은 뒤 다음 행동을 선택하도록 합니다. [OpenAI Agents SDK 빠른 시작](https://openai.github.io/openai-agents-python/ko/quickstart/)
+- **한국투자증권(KIS) Open API:** [서비스 신청·인증 안내](https://apiportal.koreainvestment.com/about-howto) · [공모주 청약 일정 공식 예제](https://github.com/koreainvestment/open-trading-api/blob/main/examples_llm/domestic_stock/ksdinfo_pub_offer/ksdinfo_pub_offer.py) · [국내주식 일별 시세 공식 예제](https://github.com/koreainvestment/open-trading-api/blob/main/examples_llm/domestic_stock/inquire_daily_itemchartprice/inquire_daily_itemchartprice.py)
+- **OpenAI Agents SDK:** [빠른 시작](https://openai.github.io/openai-agents-python/ko/quickstart/)
 
 ## 환경변수
 
