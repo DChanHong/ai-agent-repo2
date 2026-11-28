@@ -38,7 +38,7 @@
 
 ## API 공식 문서
 
-- **한국투자증권(KIS) Open API:** [서비스 신청·인증 안내](https://apiportal.koreainvestment.com/about-howto) · [공모주 청약 일정 공식 예제](https://github.com/koreainvestment/open-trading-api/blob/main/examples_llm/domestic_stock/ksdinfo_pub_offer/ksdinfo_pub_offer.py) · [국내주식 일별 시세 공식 예제](https://github.com/koreainvestment/open-trading-api/blob/main/examples_llm/domestic_stock/inquire_daily_itemchartprice/inquire_daily_itemchartprice.py)
+- **한국투자증권(KIS) Open API:** [서비스 신청·인증 안내](https://apiportal.koreainvestment.com/about-howto)
 - **OpenAI Agents SDK:** [빠른 시작](https://openai.github.io/openai-agents-python/ko/quickstart/)
 
 ## 환경변수
