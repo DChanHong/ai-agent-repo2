@@ -39,3 +39,33 @@
 | 요청 전체의 실행 한도 | 모델의 추가 조회와 자동 재시도는 실행할 때마다 같은 한도에서 1회를 사용합니다. 6회째에 확보한 근거로 답하면 정상 종료합니다. 7번째 실행을 시도하면 외부 전송 전에 차단하고 종료 이유를 `request_tool_limit`으로 기록합니다. | [한도 확인과 차단](harness/runtime/retry.py#L60) · [종료 이유 기록](harness/runtime/run_record.py#L196) |
 
 실행 JSON에서는 **모델이 도구를 요청한 횟수**, **자동 재시도를 포함한 도구 실행 시도 횟수**, **실제 외부 API 전송 횟수**를 각각 확인할 수 있습니다. 예를 들어 전송 전에 타임아웃을 주입하면 일정 도구를 세 번 시도해도 KIS 전송은 0회입니다. [실행 기록 집계](harness/runtime/run_record.py#L205) · [지속 타임아웃 실행 기록](output/01-하네스-중간판/harness/persistent-timeout.json)
+
+### 설치·실행 방법과 환경변수
+
+#### 1. 실행 버전
+
+`baseline`은 원본 기준선, `baseline-compare`는 공통 지시문을 맞춘 비교용 기준선, `harness`는 사용자별 기억과 실행 통제를 적용한 버전입니다.
+
+#### 2. 환경변수와 공시 인덱스 준비
+
+| 준비 항목 | 설정 위치 | 용도 |
+|---|---|---|
+| `OPENAI_API_KEY` | `harness/.env` | 답변 생성과 공시 검색용 임베딩에 사용합니다. |
+| `KIS_APP_KEY` | `harness/.env` | 한국투자증권(KIS) API 접근 토큰을 발급받을 때 사용하는 앱 키입니다. |
+| `KIS_APP_SECRET` | `harness/.env` | 토큰 발급 시 앱 키와 함께 사용하는 앱 시크릿입니다. |
+| 공시 인덱스 | 실행할 버전의 `.cache/chroma/` | Git에 포함되지 않으므로 준비된 Chroma 폴더 전체를 복사합니다. 일정 조회 시 접수번호를 찾고, 해당 공시의 PDF 원문을 검색하는 데 사용합니다. |
+
+#### 3. 실행 명령
+
+`uv`가 설치된 터미널에서 저장소 루트를 기준으로 실행합니다. `version`만 바꾸면 세 버전 모두 같은 명령을 사용할 수 있습니다. `uv run --locked`는 잠금 파일에 맞춰 의존성을 설치한 뒤 실행합니다.
+
+```bash
+version=harness
+cd "week-06/DChanHong/$version"
+uv run --locked --env-file ../harness/.env python main.py --user-id demo-a \
+  '2026년 11월 2~6일 일반청약 중 가장 먼저 마감하는 공모주와 마감일을 알려줘.'
+```
+
+실행하면 실제 모델과 필요한 API를 호출합니다. 같은 사용자로 이어서 물을 때는 `--user-id`를 유지하고 질문만 바꿉니다. 실행 기록은 해당 버전의 `.cache/run-logs/`에 저장됩니다.
+
+[검증 결과와 실행 기록](results.md)
