@@ -23,3 +23,19 @@ OpenAI Agents SDK에서 SQLiteSession을 사용하면 대화 기록이 세션별
 Claude Code에서 샌드박스를 켜면 셸 명령어가 수정할 수 있는 폴더와 접속할 수 있는 도메인을 정할 수 있습니다. 예를 들어 테스트 명령은 프로젝트 파일을 수정할 수 있지만, 쓰기가 허용되지 않은 폴더에 결과를 저장하려 하면 차단됩니다.
 
 [Claude Code 공식 문서 · 샌드박스](https://code.claude.com/docs/en/sandboxing)
+
+**[ 실행 통제 ]**
+
+OpenAI Agents SDK에서 이메일 발송 도구에 사용자 승인이 필요하도록 설정하면, 모델이 발송을 요청해도 SDK는 도구를 실행하기 전에 멈춥니다. 사용자가 승인하면 이메일을 보내고, 거부하면 해당 발송 요청을 건너뜁니다.
+
+[OpenAI Agents SDK 공식 문서 · 사용자 승인](https://openai.github.io/openai-agents-python/ko/human_in_the_loop/)
+
+**[ 관찰과 검증 ]**
+
+OpenAI Agents SDK는 한 번의 실행에서 모델과 도구가 호출된 순서와 각 호출의 시작·종료 시각을 기록합니다. 예를 들어 에이전트가 “검색했습니다”라고 답했을 때, 실행 기록을 열어 검색 도구를 실제로 몇 번 호출했는지 확인할 수 있습니다.
+
+[OpenAI Agents SDK 공식 문서 · 트레이싱](https://openai.github.io/openai-agents-python/ko/tracing/)
+
+## 3. 다섯 묶음에 들어가지 않는 요소가 있었나요?
+
+이번에 조사한 사례에서는 다섯 묶음에 포함되지 않는 요소를 따로 찾지 못했습니다.
