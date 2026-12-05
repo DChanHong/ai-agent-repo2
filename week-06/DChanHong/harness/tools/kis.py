@@ -7,8 +7,7 @@ import tempfile
 import time
 from contextlib import contextmanager
 from contextvars import ContextVar
-from datetime import date, datetime, timedelta, timezone
-from email.utils import parsedate_to_datetime
+from datetime import date, timedelta
 from functools import cache
 from itertools import repeat
 from threading import Lock
@@ -16,7 +15,7 @@ from threading import Lock
 import httpx
 
 from runtime import CACHE_ROOT
-from runtime.retry import LookupFailure, TransientLookupError, is_retry
+from runtime.retry import LookupFailure, TransientLookupError, is_retry, retry_after_seconds
 from runtime.run_record import record_api_call
 
 BASE_URL = "https://openapi.koreainvestment.com:9443"
@@ -39,19 +38,6 @@ class KisError(LookupFailure):
     pass
 
 
-def _retry_after(response):
-    value = response.headers.get("Retry-After", "").strip()
-    if not value:
-        return None
-    if value.isascii() and value.isdecimal():
-        return int(value)
-    try:
-        retry_at = parsedate_to_datetime(value)
-        return max(0.0, (retry_at - datetime.now(timezone.utc)).total_seconds())
-    except (TypeError, ValueError, OverflowError):
-        return None
-
-
 def _response_data(response):
     try:
         data = response.json()
@@ -60,7 +46,7 @@ def _response_data(response):
     if not isinstance(data, dict):
         raise KisError(f"KIS 응답이 객체가 아닙니다 (HTTP {response.status_code}).")
     if data.get("msg_cd") == "EGW00201":
-        raise TransientLookupError("KIS 호출 빈도 제한 (EGW00201)", retry_after=_retry_after(response))
+        raise TransientLookupError("KIS 호출 빈도 제한 (EGW00201)", retry_after=retry_after_seconds(response.headers))
     return data
 
 
@@ -90,7 +76,7 @@ class KisClient:
                         status_code=response.status_code, retry=is_retry())
         if response.status_code in (429, 502, 503, 504):
             raise TransientLookupError(f"KIS 일시 응답 오류 (HTTP {response.status_code})",
-                                       retry_after=_retry_after(response))
+                                       retry_after=retry_after_seconds(response.headers))
         return response
 
     def _token(self):
@@ -136,7 +122,7 @@ class KisClient:
             code = data.get("msg_cd", str(res.status_code))
             if code == "EGW00123":
                 self.token_file.unlink(missing_ok=True)
-                raise TransientLookupError("KIS 접근토큰 만료 (EGW00123)", retry_after=_retry_after(res))
+                raise TransientLookupError("KIS 접근토큰 만료 (EGW00123)", retry_after=retry_after_seconds(res.headers))
             raise KisError(f"KIS 조회 실패 ({tr_id}, {code}, HTTP {res.status_code})")
 
     def offers(self, start: date, end: date):

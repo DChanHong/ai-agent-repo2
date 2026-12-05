@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import re
+import subprocess
 from collections import Counter
 from contextvars import ContextVar
 from datetime import datetime, timedelta
@@ -29,10 +30,20 @@ SOURCE_FILES = (
     ".python-version", "pyproject.toml", "uv.lock",
 )
 _active: ContextVar[RunRecord | None] = ContextVar("harness_run", default=None)
+current_lookup_attempt = ContextVar("current_lookup_attempt", default=None)
 
 
 def _now():
     return datetime.now().astimezone()
+
+
+def _git_commit():
+    try:
+        result = subprocess.run(["git", "rev-parse", "--verify", "HEAD"], cwd=HARNESS_ROOT,
+                                capture_output=True, text=True, check=True)
+    except (OSError, subprocess.CalledProcessError):
+        return None
+    return result.stdout.strip()
 
 
 def record_lookup_event(kind, details, **fields):
@@ -96,6 +107,7 @@ class RunRecord(RunHooks):
             "request": question, "scenario": scenario, "expected_behavior": expected_behavior,
             "model": model, "state_before": None, "state_after": None,
             "events": self.events, "final_answer": None, "stop_reason": None,
+            "git_commit": _git_commit(),
             "source_sha256": {name: hashlib.sha256((HARNESS_ROOT / name).read_bytes()).hexdigest()
                               for name in SOURCE_FILES},
         }
@@ -125,6 +137,9 @@ class RunRecord(RunHooks):
             "error": error, "retry": retry, "usage": usage,
             "cost": estimate_cost(service=service, model=model, sent=sent, **usage),
         }
+        attempt = current_lookup_attempt.get()
+        if attempt is not None:
+            event.update(call_id=attempt["call_id"], request_attempt=attempt["request_attempt"])
         self.api_calls.append(event)
         self.events.append(event)
 
@@ -188,13 +203,16 @@ class RunRecord(RunHooks):
         for event, started in self.active_tools.values():
             event.update(status="interrupted", elapsed_seconds=round(now-started, 4))
         tool_requests = [e for e in self.events if e["event"] == "tool_call"]
-        lookup_ids = {e["call_id"] for e in self.events if e["event"] in {"lookup_attempt", "lookup_blocked"}}
         attempts = [e for e in self.events if e["event"] == "lookup_attempt"]
+        if any(e.get("stop_reason") == "request_tool_limit" for e in self.events):
+            if exc_type:
+                self.report["finalization_error"] = exc_type.__name__
+            self.report["stop_reason"] = "request_tool_limit"
         self.report.update(
             ended_at=_now().isoformat(), elapsed_seconds=round(now-self.started_clock, 4),
             model_calls=len(self.model_calls),
             tool_requests=len(tool_requests),
-            tool_calls=len(attempts) + sum(e["call_id"] not in lookup_ids for e in tool_requests),
+            tool_calls=len(attempts),
             automatic_retries=sum(e["retry"] for e in attempts),
             actual_api_calls=dict(Counter(e["service"] for e in self.api_calls if e["sent"])),
             cost_summary=summarize_costs(self.api_calls),

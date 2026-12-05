@@ -80,6 +80,7 @@ class ScheduleRetryTests(IsolatedAsyncioTestCase):
         api = [e for e in report["events"] if e["event"] == "api_call"]
         self.assertEqual([(e["sent"], e["retry"]) for e in api],
                          [(False, False), (True, True), (True, True)])
+        self.assertEqual([e["request_attempt"] for e in api], [1, 2, 2])
         self.assertEqual(report["actual_api_calls"], {"kis": 2})
 
     async def test_second_batch_503_restarts_entire_schedule(self):

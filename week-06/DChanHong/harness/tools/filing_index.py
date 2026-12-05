@@ -6,10 +6,15 @@ from time import perf_counter
 import chromadb
 import httpx2
 from agents import function_tool
-from openai import DefaultHttpxClient, OpenAI
+from agents.tool_context import ToolContext
+from chromadb.errors import ChromaError
+from openai import APIConnectionError, APIStatusError, APITimeoutError, DefaultHttpxClient, OpenAI, OpenAIError
 
 from prompts.instructions import FILING_SEARCH_TOOL_DESCRIPTION
 from runtime import CACHE_ROOT
+from runtime.retry import (
+    LookupFailure, TransientLookupError, is_retry, lookup_tools_enabled, retry_after_seconds, run_lookup,
+)
 from runtime.run_record import record_api_call
 
 
@@ -19,10 +24,10 @@ EMBEDDING_MODEL = "text-embedding-3-small"
 
 
 class EmbeddingHttpClient(DefaultHttpxClient):
-    """질문 임베딩의 HTTP 시도와 사용량을 기록한다. SDK의 재시도도 개별 기록한다."""
+    """하네스의 시도별 임베딩 전송 시간·상태·사용량을 기록한다."""
 
     def send(self, request, **kwargs):
-        retry = int(request.headers.get("x-stainless-retry-count", "0")) > 0
+        retry = is_retry()
         started = perf_counter()
         try:
             response = super().send(request, **kwargs)
@@ -43,6 +48,26 @@ class EmbeddingHttpClient(DefaultHttpxClient):
                         status_code=response.status_code, retry=retry,
                         input_tokens=usage.get("prompt_tokens"))
         return response
+
+
+def _embed_question(question):
+    try:
+        with EmbeddingHttpClient() as http:
+            client = OpenAI(http_client=http, max_retries=0)
+            response = client.embeddings.create(model=EMBEDDING_MODEL, input=[question])
+    except APIStatusError as exc:
+        message = f"공시 검색 임베딩 요청 실패 (HTTP {exc.status_code})"
+        if exc.status_code in (429, 502, 503, 504):
+            raise TransientLookupError(message, retry_after=retry_after_seconds(exc.response.headers)) from exc
+        raise LookupFailure(message) from exc
+    except APIConnectionError as exc:
+        disconnected = isinstance(exc.__cause__, (httpx2.NetworkError, httpx2.RemoteProtocolError))
+        if isinstance(exc, APITimeoutError) or disconnected:
+            raise TransientLookupError("공시 검색 임베딩 요청 중 일시적인 통신 오류가 발생했습니다.") from exc
+        raise LookupFailure("공시 검색 임베딩 요청을 전송하지 못했습니다.") from exc
+    except OpenAIError as exc:
+        raise LookupFailure(f"공시 검색 임베딩 실패 ({type(exc).__name__})") from exc
+    return response.data[0].embedding
 
 
 def indexed_receipts(companies: list[str]) -> dict[str, set[str]]:
@@ -71,10 +96,8 @@ def search_filing(receipt_no: str, question: str) -> dict:
 
     client = chromadb.PersistentClient(path=str(DB_DIR))
     collection = client.get_collection(name=COLLECTION_NAME, embedding_function=None)
-    with OpenAI(http_client=EmbeddingHttpClient()) as embedding_client:
-        response = embedding_client.embeddings.create(model=EMBEDDING_MODEL, input=[question])
     matches = collection.query(
-        query_embeddings=[response.data[0].embedding],
+        query_embeddings=[_embed_question(question)],
         where={"receipt_no": receipt_no},
         n_results=5,
         include=["documents", "metadatas"],
@@ -91,8 +114,22 @@ def search_filing(receipt_no: str, question: str) -> dict:
     }
 
 
+def _search_with_retry(call_id, receipt_no, question):
+    try:
+        return run_lookup("search_filing", call_id, search_filing, receipt_no=receipt_no, question=question)
+    except (LookupFailure, ValueError, FileNotFoundError) as exc:
+        return {"evidence": [], "issues": [str(exc)]}
+    except ChromaError as exc:
+        return {"evidence": [], "issues": [f"공시 인덱스 조회 실패 ({type(exc).__name__})"]}
+
+
+def _search_tool(ctx: ToolContext, receipt_no: str, question: str) -> dict:
+    return _search_with_retry(ctx.tool_call_id, receipt_no, question)
+
+
 search_filing_tool = function_tool(
-    search_filing, description_override=FILING_SEARCH_TOOL_DESCRIPTION, use_docstring_info=False,
+    _search_tool, name_override="search_filing", description_override=FILING_SEARCH_TOOL_DESCRIPTION,
+    use_docstring_info=False, is_enabled=lookup_tools_enabled,
 )
 
 
@@ -101,4 +138,4 @@ if __name__ == "__main__":
     parser.add_argument("receipt_no", help="DART 접수번호 14자리")
     parser.add_argument("question", help="공시에서 확인할 질문")
     args = parser.parse_args()
-    print(json.dumps(search_filing(args.receipt_no, args.question), ensure_ascii=False, indent=2))
+    print(json.dumps(_search_with_retry("cli", args.receipt_no, args.question), ensure_ascii=False, indent=2))

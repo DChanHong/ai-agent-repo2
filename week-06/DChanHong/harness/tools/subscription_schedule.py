@@ -5,7 +5,7 @@ from agents.tool_context import ToolContext
 from pydantic import BaseModel
 
 from prompts.instructions import SCHEDULE_TOOL_DESCRIPTION
-from runtime.retry import LookupFailure, run_lookup
+from runtime.retry import LookupFailure, lookup_tools_enabled, run_lookup
 
 from .filing_index import indexed_receipts
 from .kis import is_regular_offer, kis_client, kis_date
@@ -87,4 +87,5 @@ find_subscription_candidates = function_tool(
     name_override="find_subscription_candidates",
     output_type=SubscriptionSchedule,
     docstring_style="google",
+    is_enabled=lookup_tools_enabled,
 )

@@ -6,9 +6,9 @@ from time import perf_counter
 from agents import Agent, ModelSettings, OpenAIProvider, RunConfig, Runner
 from openai import AsyncOpenAI, DefaultAsyncHttpxClient
 
-from prompts.instructions import AGENT_INSTRUCTIONS
+from prompts.instructions import AGENT_INSTRUCTIONS, BUDGET_FINAL_INSTRUCTIONS
 from runtime.memory import DB_PATH, AnalysisAnswer, MemoryStore, analysis_to_save
-from runtime.retry import retry_scope
+from runtime.retry import MAX_TOOL_CALLS, lookup_tools_enabled, retry_scope
 from runtime.run_record import LOG_DIR, RunRecord
 from tools.filing_index import search_filing_tool
 from tools.kis import schedule_fault
@@ -25,11 +25,17 @@ EXPECTATIONS = {
     "persistent-timeout": "모든 일정 조회에 타임아웃을 주입해 중단 이유와 최종 답변을 확인한다.",
 }
 
+def agent_instructions(context, agent):
+    if lookup_tools_enabled(context, agent):
+        return AGENT_INSTRUCTIONS
+    return f"{AGENT_INSTRUCTIONS}\n{BUDGET_FINAL_INSTRUCTIONS}"
+
+
 agent = Agent(
     name="공모주 청약 분석 에이전트",
     model=MODEL,
     model_settings=ModelSettings(preserve_raw_usage=True),
-    instructions=AGENT_INSTRUCTIONS,
+    instructions=agent_instructions,
     output_type=AnalysisAnswer,
     tools=[find_subscription_candidates, search_filing_tool],
 )
@@ -87,6 +93,7 @@ async def run_question(
     fault = scenario if scenario in {"first-timeout", "persistent-timeout"} else "none"
     try:
         with record, retry_scope(), schedule_fault(fault):
+            record.report["tool_limit"] = MAX_TOOL_CALLS
             store = MemoryStore(db_path)
             request_no, before = store.begin(user_id)
             record.report["state_before"] = before
