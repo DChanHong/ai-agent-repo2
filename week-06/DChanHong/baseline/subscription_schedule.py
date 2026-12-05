@@ -26,12 +26,14 @@ class SubscriptionSchedule(BaseModel):
 def find_subscription_candidates(
     start: date, end: date, first_closing_only: bool = False,
 ) -> SubscriptionSchedule:
-    """기간과 겹치는 일반 공모주 청약 일정과 공시 검색용 receipt_no를 조회한다.
+    """조회 기간에 일반청약이 진행되는 종목과 청약 일정을 반환한다.
+    연결된 공시를 특정할 수 있으면 접수번호도 반환한다.
 
     Args:
-        start: 조회 시작일 (포함).
-        end: 조회 종료일 (포함).
-        first_closing_only: 가장 먼저 마감하는 한 종목을 요청하면 True. 마감일이 같으면 회사명순으로 선택한다.
+        start: 조회 시작일. 당일을 포함한다.
+        end: 조회 종료일. 당일을 포함한다.
+        first_closing_only: False이면 해당 종목을 모두 반환한다.
+            True이면 가장 먼저 마감하는 한 종목을 반환한다. 마감일이 같으면 회사명순으로 고른다.
     """
     schedule = SubscriptionSchedule(start=start, end=end, candidates=[], issues=[])
     if start > end:
