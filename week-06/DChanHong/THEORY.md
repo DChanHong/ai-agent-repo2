@@ -17,3 +17,9 @@ Claude Code에 GitHub MCP 서버를 연결하면 “이 저장소의 열린 이�
 OpenAI Agents SDK에서 SQLiteSession을 사용하면 대화 기록이 세션별로 저장됩니다. 같은 세션에서 후속 질문을 보내면 SDK가 이전 대화 기록을 새 질문과 함께 모델에 전달해 대화의 맥락을 이어갈 수 있습니다.
 
 [OpenAI Agents SDK 공식 문서 · 세션](https://openai.github.io/openai-agents-python/ko/sessions/)
+
+**[ 도구 실행 환경 ]**
+
+Claude Code에서 샌드박스를 켜면 셸 명령어가 수정할 수 있는 폴더와 접속할 수 있는 도메인을 정할 수 있습니다. 예를 들어 테스트 명령은 프로젝트 파일을 수정할 수 있지만, 쓰기가 허용되지 않은 폴더에 결과를 저장하려 하면 차단됩니다.
+
+[Claude Code 공식 문서 · 샌드박스](https://code.claude.com/docs/en/sandboxing)
