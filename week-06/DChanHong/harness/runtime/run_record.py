@@ -23,7 +23,8 @@ from .call_cost import estimate_cost, summarize_costs
 
 LOG_DIR = CACHE_ROOT / "run-logs"
 SOURCE_FILES = (
-    "main.py", "runtime/__init__.py", "runtime/run_record.py", "runtime/call_cost.py",
+    "main.py", "prompts/__init__.py", "prompts/instructions.py",
+    "runtime/__init__.py", "runtime/run_record.py", "runtime/call_cost.py",
     "tools/__init__.py", "tools/kis.py", "tools/subscription_schedule.py", "tools/filing_index.py",
     ".python-version", "pyproject.toml", "uv.lock",
 )

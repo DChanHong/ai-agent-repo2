@@ -2,11 +2,12 @@ import argparse
 import asyncio
 from time import perf_counter
 
-from agents import Agent, ModelSettings, OpenAIProvider, RunConfig, Runner, function_tool
+from agents import Agent, ModelSettings, OpenAIProvider, RunConfig, Runner
 from openai import AsyncOpenAI, DefaultAsyncHttpxClient
 
+from prompts.instructions import AGENT_INSTRUCTIONS
 from runtime.run_record import RunRecord
-from tools.filing_index import search_filing
+from tools.filing_index import search_filing_tool
 from tools.kis import schedule_fault
 from tools.subscription_schedule import find_subscription_candidates
 
@@ -25,16 +26,8 @@ agent = Agent(
     name="공모주 청약 분석 에이전트",
     model=MODEL,
     model_settings=ModelSettings(preserve_raw_usage=True),
-    instructions=(
-        "사용자의 질문에 필요한 도구와 검색어를 선택하세요. "
-        "기간 내 가장 먼저 마감하는 한 종목을 찾을 때는 일정 도구의 first_closing_only를 true로 설정하세요. "
-        "공시를 확인할 때는 선택한 종목의 receipt_no를 그대로 사용하세요. "
-        "종목을 특정할 수 없으면 사용자에게 종목명을 물어보고, 접수번호를 추측하지 마세요. "
-        "종목을 고른 이유를 짧게 밝히고, 기관 반응을 물으면 공시에서 확인한 수치를 근거로 해석하세요. "
-        "인용한 수치에는 단위, PDF 쪽수, DART 원문 링크를 붙이세요. "
-        "자료가 부족하면 검색어를 바꿔 조회하거나, 끝내 확인하지 못한 항목을 밝혀 답하세요."
-    ),
-    tools=[find_subscription_candidates, function_tool(search_filing)],
+    instructions=AGENT_INSTRUCTIONS,
+    tools=[find_subscription_candidates, search_filing_tool],
 )
 
 

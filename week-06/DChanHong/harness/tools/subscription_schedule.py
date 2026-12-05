@@ -3,6 +3,8 @@ from datetime import date, timedelta
 from agents import function_tool
 from pydantic import BaseModel
 
+from prompts.instructions import SCHEDULE_TOOL_DESCRIPTION
+
 from .filing_index import indexed_receipts
 from .kis import KisError, is_regular_offer, kis_client, kis_date
 
@@ -22,17 +24,9 @@ class SubscriptionSchedule(BaseModel):
     issues: list[str]
 
 
-@function_tool(output_type=SubscriptionSchedule)
-def find_subscription_candidates(
+def _find_subscription_candidates(
     start: date, end: date, first_closing_only: bool = False,
 ) -> SubscriptionSchedule:
-    """기간과 겹치는 일반 공모주 청약 일정과 공시 검색용 receipt_no를 조회한다.
-
-    Args:
-        start: 조회 시작일 (포함).
-        end: 조회 종료일 (포함).
-        first_closing_only: 가장 먼저 마감하는 한 종목을 요청하면 True. 마감일이 같으면 회사명순으로 선택한다.
-    """
     schedule = SubscriptionSchedule(start=start, end=end, candidates=[], issues=[])
     if start > end:
         schedule.issues.append("조회 시작일이 종료일보다 늦습니다.")
@@ -75,3 +69,13 @@ def find_subscription_candidates(
         elif numbers:
             schedule.issues.append(f"{candidate.company} 공시가 여러 건이어서 접수번호를 특정할 수 없습니다.")
     return schedule
+
+
+# SDK가 도구를 등록할 때 이 문서의 Args 절에서 각 인자의 설명을 읽는다.
+_find_subscription_candidates.__doc__ = SCHEDULE_TOOL_DESCRIPTION
+find_subscription_candidates = function_tool(
+    _find_subscription_candidates,
+    name_override="find_subscription_candidates",
+    output_type=SubscriptionSchedule,
+    docstring_style="google",
+)

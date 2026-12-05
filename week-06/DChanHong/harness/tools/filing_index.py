@@ -5,8 +5,10 @@ from time import perf_counter
 
 import chromadb
 import httpx2
+from agents import function_tool
 from openai import DefaultHttpxClient, OpenAI
 
+from prompts.instructions import FILING_SEARCH_TOOL_DESCRIPTION
 from runtime import CACHE_ROOT
 from runtime.run_record import record_api_call
 
@@ -59,7 +61,6 @@ def indexed_receipts(companies: list[str]) -> dict[str, set[str]]:
 
 
 def search_filing(receipt_no: str, question: str) -> dict:
-    """지정한 접수번호의 공시에서 질문과 관련된 PDF 원문 조각을 찾는다."""
     if not re.fullmatch(r"[0-9]{14}", receipt_no):
         raise ValueError("접수번호는 14자리 숫자로 입력하세요.")
     question = question.strip()
@@ -88,6 +89,11 @@ def search_filing(receipt_no: str, question: str) -> dict:
         "source_url": f"https://dart.fss.or.kr/dsaf001/main.do?rcpNo={receipt_no}",
         "evidence": evidence,
     }
+
+
+search_filing_tool = function_tool(
+    search_filing, description_override=FILING_SEARCH_TOOL_DESCRIPTION, use_docstring_info=False,
+)
 
 
 if __name__ == "__main__":
