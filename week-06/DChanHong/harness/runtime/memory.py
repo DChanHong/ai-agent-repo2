@@ -5,10 +5,105 @@ import sqlite3
 from contextlib import closing
 from pathlib import Path
 
+from pydantic import BaseModel
+
 from runtime import CACHE_ROOT
 
 
 DB_PATH = CACHE_ROOT / "memory.sqlite3"
+
+
+class Citation(BaseModel):
+    page: int
+    quote: str
+
+
+class AnalysisUpdate(BaseModel):
+    company: str
+    receipt_no: str
+    as_of: str | None
+    evidence: list[Citation]
+    pending: list[str]
+
+
+class AnalysisAnswer(BaseModel):
+    answer: str
+    analysis: AnalysisUpdate | None
+
+
+def _observed_filings(events):
+    targets = set()
+    single_selections = set()
+    excerpts = {}
+    for event in events:
+        result = event.get("result")
+        if event["event"] != "tool_call" or not isinstance(result, dict):
+            continue
+        if event["name"] == "find_subscription_candidates":
+            rows = result["candidates"]
+            for row in rows:
+                pair = (row["company"], row.get("receipt_no"))
+                targets.add(pair)
+                if pair[1] and len(rows) == 1 and event["arguments"].get("first_closing_only"):
+                    single_selections.add(pair)
+        elif event["name"] == "search_filing":
+            receipt = result.get("receipt_no")
+            if not receipt or receipt != event["arguments"].get("receipt_no"):
+                continue
+            for item in result.get("evidence", []):
+                pair = (item["company"], receipt)
+                targets.add(pair)
+                key = (*pair, item["page"])
+                excerpts.setdefault(key, []).append((item["text"], event["started_at"]))
+    return targets, single_selections, excerpts
+
+
+def analysis_to_save(output, events, previous, started_at):
+    """선택한 종목을 실제 조회 결과와 대조하고 확인한 인용만 근거로 보관한다."""
+    if output is not None and output.analysis is None:
+        return None
+    targets, single_selections, excerpts = _observed_filings(events)
+    if output is None:
+        # 실행이 중단되면 일정 도구가 유일하게 확정한 대상만 이어갈 수 있다.
+        if len(single_selections) != 1 or targets != single_selections:
+            return None
+        company, receipt = next(iter(single_selections))
+    else:
+        company, receipt = output.analysis.company, output.analysis.receipt_no
+        if (company, receipt) not in targets:
+            return None
+
+    same_filing = previous and (previous["company"], previous["receipt_no"]) == (company, receipt)
+    prior = previous if same_filing else {}
+    evidence = list(prior.get("evidence", []))
+    if output is None:
+        pending = [*prior.get("pending", []), "종목 선정 뒤 실행이 중단돼 분석을 마치지 못했습니다."]
+        as_of = None
+    else:
+        update = output.analysis
+        as_of = update.as_of
+        pending = list(update.pending)
+        for citation in update.evidence:
+            quote = " ".join(citation.quote.split())
+            page = citation.page
+            if any(e["page"] == page and " ".join(e["quote"].split()) == quote for e in evidence):
+                continue
+            chunks = excerpts.get((company, receipt, page), [])
+            retrieved_at = next(
+                (ts for text, ts in chunks if quote and quote in " ".join(text.split())), None
+            )
+            if retrieved_at is None:
+                pending.append(f"PDF {page}쪽의 인용문을 조회한 원문에서 확인하지 못했습니다.")
+            else:
+                evidence.append({"page": page, "quote": citation.quote.strip(), "retrieved_at": retrieved_at})
+
+    return {
+        "company": company, "receipt_no": receipt,
+        "as_of": as_of or started_at,
+        "source_url": f"https://dart.fss.or.kr/dsaf001/main.do?rcpNo={receipt}",
+        "evidence": evidence, "pending": list(dict.fromkeys(pending)),
+        "last_answer": output.answer if output is not None else None,
+    }
 
 
 class MemoryStore:

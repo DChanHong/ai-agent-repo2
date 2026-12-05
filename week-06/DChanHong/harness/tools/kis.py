@@ -7,7 +7,8 @@ import tempfile
 import time
 from contextlib import contextmanager
 from contextvars import ContextVar
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
 from functools import cache
 from itertools import repeat
 from threading import Lock
@@ -15,6 +16,7 @@ from threading import Lock
 import httpx
 
 from runtime import CACHE_ROOT
+from runtime.retry import LookupFailure, TransientLookupError, is_retry
 from runtime.run_record import record_api_call
 
 BASE_URL = "https://openapi.koreainvestment.com:9443"
@@ -33,8 +35,33 @@ def schedule_fault(mode: str):
         _injected_timeouts.reset(token)
 
 
-class KisError(RuntimeError):
+class KisError(LookupFailure):
     pass
+
+
+def _retry_after(response):
+    value = response.headers.get("Retry-After", "").strip()
+    if not value:
+        return None
+    if value.isascii() and value.isdecimal():
+        return int(value)
+    try:
+        retry_at = parsedate_to_datetime(value)
+        return max(0.0, (retry_at - datetime.now(timezone.utc)).total_seconds())
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def _response_data(response):
+    try:
+        data = response.json()
+    except ValueError as exc:
+        raise KisError(f"KIS 응답 형식을 확인할 수 없습니다 (HTTP {response.status_code}).") from exc
+    if not isinstance(data, dict):
+        raise KisError(f"KIS 응답이 객체가 아닙니다 (HTTP {response.status_code}).")
+    if data.get("msg_cd") == "EGW00201":
+        raise TransientLookupError("KIS 호출 빈도 제한 (EGW00201)", retry_after=_retry_after(response))
+    return data
 
 
 class KisClient:
@@ -49,19 +76,24 @@ class KisClient:
         key_id = hashlib.sha256(self.key.encode()).hexdigest()[:20]
         self.token_file = CACHE_DIR / f"{key_id}.json"
 
-    def _request(self, method, path, operation, *, retry=False, **kwargs):
+    def _request(self, method, path, operation, **kwargs):
         started = time.perf_counter()
         try:
             response = self.http.request(method, path, **kwargs)
         except httpx.HTTPError as exc:
             record_api_call("kis", operation, elapsed_seconds=time.perf_counter() - started,
-                            error=type(exc).__name__, retry=retry)
-            raise
+                            error=type(exc).__name__, retry=is_retry())
+            if isinstance(exc, (httpx.TimeoutException, httpx.NetworkError, httpx.RemoteProtocolError)):
+                raise TransientLookupError(f"KIS 일시 통신 오류 ({type(exc).__name__})") from exc
+            raise KisError(f"KIS 요청 실패 ({type(exc).__name__})") from exc
         record_api_call("kis", operation, elapsed_seconds=time.perf_counter() - started,
-                        status_code=response.status_code, retry=retry)
+                        status_code=response.status_code, retry=is_retry())
+        if response.status_code in (429, 502, 503, 504):
+            raise TransientLookupError(f"KIS 일시 응답 오류 (HTTP {response.status_code})",
+                                       retry_after=_retry_after(response))
         return response
 
-    def _token(self, *, retry=False):
+    def _token(self):
         if self.token_file.exists():
             try:
                 saved = json.loads(self.token_file.read_text())
@@ -69,52 +101,50 @@ class KisClient:
                     return saved["token"]
             except (KeyError, ValueError, TypeError):
                 pass
-        res = self._request("POST", "/oauth2/tokenP", "token", retry=retry, json={
+        res = self._request("POST", "/oauth2/tokenP", "token", json={
             "grant_type": "client_credentials", "appkey": self.key, "appsecret": self.secret,
         })
-        if res.is_error:
+        data = _response_data(res)
+        if not res.is_success:
             raise KisError(f"KIS 토큰 발급 실패 (HTTP {res.status_code})")
-        data = res.json()
         token = data.get("access_token")
-        if not token:
+        if not isinstance(token, str) or not token:
             raise KisError("KIS 접근토큰을 발급받지 못했습니다.")
+        try:
+            expires_at = time.time() + int(data["expires_in"])
+        except (KeyError, TypeError, ValueError, OverflowError) as exc:
+            raise KisError("KIS 토큰 만료 시간을 확인할 수 없습니다.") from exc
         CACHE_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
         with tempfile.NamedTemporaryFile(mode="w", dir=CACHE_DIR, delete=False) as out:
-            json.dump({"token": token, "expires_at": time.time() + int(data["expires_in"])}, out)
+            json.dump({"token": token, "expires_at": expires_at}, out)
         os.replace(out.name, self.token_file)
         return token
 
     def get(self, path, tr_id, params, continuation=""):
         with self.lock:
-            try:
-                for attempt in range(3):
-                    token = self._token(retry=attempt > 0)
-                    time.sleep(max(0, 0.55 - (time.monotonic() - self.last_call)))
-                    self.last_call = time.monotonic()
-                    res = self._request("GET", path, "schedule", retry=attempt > 0, params=params, headers={
-                        "authorization": f"Bearer {token}", "appkey": self.key,
-                        "appsecret": self.secret, "tr_id": tr_id, "custtype": "P",
-                        "tr_cont": continuation,
-                    })
-                    data = res.json()
-                    if res.is_success and data.get("rt_cd") == "0":
-                        return data, res.headers.get("tr_cont", "")
-                    code = data.get("msg_cd", str(res.status_code))
-                    if attempt == 0 and code == "EGW00123":
-                        self.token_file.unlink(missing_ok=True)
-                        continue
-                    if attempt < 2 and (res.status_code >= 500 or res.status_code == 429 or code == "EGW00201"):
-                        time.sleep(2 ** attempt)
-                        continue
-                    raise KisError(f"KIS 조회 실패 ({tr_id}, {code})")
-            except (httpx.HTTPError, ValueError) as exc:
-                raise KisError(f"KIS 응답을 읽지 못했습니다 ({tr_id}).") from exc
+            token = self._token()
+            time.sleep(max(0, 0.55 - (time.monotonic() - self.last_call)))
+            self.last_call = time.monotonic()
+            res = self._request("GET", path, "schedule", params=params, headers={
+                "authorization": f"Bearer {token}", "appkey": self.key,
+                "appsecret": self.secret, "tr_id": tr_id, "custtype": "P",
+                "tr_cont": continuation,
+            })
+            data = _response_data(res)
+            if res.is_success and data.get("rt_cd") == "0":
+                return data, res.headers.get("tr_cont", "")
+            code = data.get("msg_cd", str(res.status_code))
+            if code == "EGW00123":
+                self.token_file.unlink(missing_ok=True)
+                raise TransientLookupError("KIS 접근토큰 만료 (EGW00123)", retry_after=_retry_after(res))
+            raise KisError(f"KIS 조회 실패 ({tr_id}, {code}, HTTP {res.status_code})")
 
     def offers(self, start: date, end: date):
         failures = _injected_timeouts.get()
         if failures is not None and next(failures, False):
-            record_api_call("kis", "schedule", elapsed_seconds=0.0, error="simulated_timeout", sent=False)
-            raise KisError("테스트용 일정 조회 타임아웃 (HTTP 전송 전)")
+            record_api_call("kis", "schedule", elapsed_seconds=0.0, error="simulated_timeout",
+                            sent=False, retry=is_retry())
+            raise TransientLookupError("테스트용 일정 조회 타임아웃 (HTTP 전송 전)")
         rows = []
         while start <= end:
             last = min(start + timedelta(days=27), end)

@@ -1,12 +1,14 @@
 from datetime import date, timedelta
 
 from agents import function_tool
+from agents.tool_context import ToolContext
 from pydantic import BaseModel
 
 from prompts.instructions import SCHEDULE_TOOL_DESCRIPTION
+from runtime.retry import LookupFailure, run_lookup
 
 from .filing_index import indexed_receipts
-from .kis import KisError, is_regular_offer, kis_client, kis_date
+from .kis import is_regular_offer, kis_client, kis_date
 
 
 class SubscriptionCandidate(BaseModel):
@@ -24,19 +26,14 @@ class SubscriptionSchedule(BaseModel):
     issues: list[str]
 
 
-def _find_subscription_candidates(
+def _lookup_schedule(
     start: date, end: date, first_closing_only: bool = False,
 ) -> SubscriptionSchedule:
     schedule = SubscriptionSchedule(start=start, end=end, candidates=[], issues=[])
     if start > end:
-        schedule.issues.append("조회 시작일이 종료일보다 늦습니다.")
-        return schedule
-    try:
-        # KIS는 청약 시작일로 조회하므로 이미 시작한 청약도 가져온다.
-        rows = kis_client().offers(start - timedelta(days=31), end)
-    except KisError as exc:
-        schedule.issues.append(str(exc))
-        return schedule
+        raise LookupFailure("조회 시작일이 종료일보다 늦습니다.")
+    # KIS는 청약 시작일로 조회하므로 이미 시작한 청약도 가져온다.
+    rows = kis_client().offers(start - timedelta(days=31), end)
 
     candidates = {}
     for row in rows:
@@ -69,6 +66,18 @@ def _find_subscription_candidates(
         elif numbers:
             schedule.issues.append(f"{candidate.company} 공시가 여러 건이어서 접수번호를 특정할 수 없습니다.")
     return schedule
+
+
+def _find_subscription_candidates(
+    ctx: ToolContext, start: date, end: date, first_closing_only: bool = False,
+) -> SubscriptionSchedule:
+    try:
+        return run_lookup(
+            ctx.tool_name, ctx.tool_call_id, _lookup_schedule,
+            start=start, end=end, first_closing_only=first_closing_only,
+        )
+    except LookupFailure as exc:
+        return SubscriptionSchedule(start=start, end=end, candidates=[], issues=[str(exc)])
 
 
 # SDK가 도구를 등록할 때 이 문서의 Args 절에서 각 인자의 설명을 읽는다.

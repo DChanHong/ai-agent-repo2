@@ -24,7 +24,7 @@ from .call_cost import estimate_cost, summarize_costs
 LOG_DIR = CACHE_ROOT / "run-logs"
 SOURCE_FILES = (
     "main.py", "prompts/__init__.py", "prompts/instructions.py",
-    "runtime/__init__.py", "runtime/run_record.py", "runtime/call_cost.py",
+    "runtime/__init__.py", "runtime/run_record.py", "runtime/call_cost.py", "runtime/memory.py", "runtime/retry.py",
     "tools/__init__.py", "tools/kis.py", "tools/subscription_schedule.py", "tools/filing_index.py",
     ".python-version", "pyproject.toml", "uv.lock",
 )
@@ -33,6 +33,15 @@ _active: ContextVar[RunRecord | None] = ContextVar("harness_run", default=None)
 
 def _now():
     return datetime.now().astimezone()
+
+
+def record_lookup_event(kind, details, **fields):
+    event = {"event": kind, "started_at": _now().isoformat(), **details, **fields}
+    record = _active.get()
+    if record is not None:
+        event["turn"] = len(record.model_calls)
+        record.events.append(event)
+    return event
 
 
 def _arguments(raw):
@@ -178,10 +187,15 @@ class RunRecord(RunHooks):
             self.model_calls[-1].update(status="interrupted", elapsed_seconds=round(now-self.model_started, 4))
         for event, started in self.active_tools.values():
             event.update(status="interrupted", elapsed_seconds=round(now-started, 4))
+        tool_requests = [e for e in self.events if e["event"] == "tool_call"]
+        lookup_ids = {e["call_id"] for e in self.events if e["event"] in {"lookup_attempt", "lookup_blocked"}}
+        attempts = [e for e in self.events if e["event"] == "lookup_attempt"]
         self.report.update(
             ended_at=_now().isoformat(), elapsed_seconds=round(now-self.started_clock, 4),
             model_calls=len(self.model_calls),
-            tool_calls=sum(e["event"] == "tool_call" for e in self.events),
+            tool_requests=len(tool_requests),
+            tool_calls=len(attempts) + sum(e["call_id"] not in lookup_ids for e in tool_requests),
+            automatic_retries=sum(e["retry"] for e in attempts),
             actual_api_calls=dict(Counter(e["service"] for e in self.api_calls if e["sent"])),
             cost_summary=summarize_costs(self.api_calls),
         )
