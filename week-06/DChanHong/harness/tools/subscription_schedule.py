@@ -3,8 +3,8 @@ from datetime import date, timedelta
 from agents import function_tool
 from pydantic import BaseModel
 
-from filing_index import indexed_receipts
-from kis import KisError, is_regular_offer, kis_client, kis_date
+from .filing_index import indexed_receipts
+from .kis import KisError, is_regular_offer, kis_client, kis_date
 
 
 class SubscriptionCandidate(BaseModel):

@@ -1,17 +1,17 @@
 import argparse
 import json
 import re
-from pathlib import Path
 from time import perf_counter
 
 import chromadb
 import httpx2
 from openai import DefaultHttpxClient, OpenAI
 
-from run_record import record_api_call
+from runtime import CACHE_ROOT
+from runtime.run_record import record_api_call
 
 
-DB_DIR = Path(__file__).resolve().parent / ".cache" / "chroma"
+DB_DIR = CACHE_ROOT / "chroma"
 COLLECTION_NAME = "ipo_filings_openai_small"
 EMBEDDING_MODEL = "text-embedding-3-small"
 

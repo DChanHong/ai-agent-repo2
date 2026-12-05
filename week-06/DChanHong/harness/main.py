@@ -5,10 +5,10 @@ from time import perf_counter
 from agents import Agent, ModelSettings, OpenAIProvider, RunConfig, Runner, function_tool
 from openai import AsyncOpenAI, DefaultAsyncHttpxClient
 
-from filing_index import search_filing
-from kis import schedule_fault
-from run_record import RunRecord
-from subscription_schedule import find_subscription_candidates
+from runtime.run_record import RunRecord
+from tools.filing_index import search_filing
+from tools.kis import schedule_fault
+from tools.subscription_schedule import find_subscription_candidates
 
 
 MODEL = "gpt-6-luna"
@@ -75,7 +75,7 @@ async def run_question(question: str, user_id: str, scenario: str):
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="공모주 기준선 에이전트에 질문합니다.")
+    parser = argparse.ArgumentParser(description="공모주 에이전트에 질문합니다.")
     parser.add_argument("question", help="분석할 질문")
     parser.add_argument("--user-id", default="user-a", help="로그에서 실행을 구분할 사용자 ID")
     parser.add_argument("--scenario", choices=["manual", *EXPECTATIONS], default="manual")

@@ -10,15 +10,15 @@ from contextvars import ContextVar
 from datetime import date, timedelta
 from functools import cache
 from itertools import repeat
-from pathlib import Path
 from threading import Lock
 
 import httpx
 
-from run_record import record_api_call
+from runtime import CACHE_ROOT
+from runtime.run_record import record_api_call
 
 BASE_URL = "https://openapi.koreainvestment.com:9443"
-CACHE_DIR = Path(__file__).resolve().parent / ".cache" / "kis"
+CACHE_DIR = CACHE_ROOT / "kis"
 _injected_timeouts = ContextVar("kis_injected_timeouts", default=None)
 
 

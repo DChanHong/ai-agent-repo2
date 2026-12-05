@@ -1,4 +1,4 @@
-"""Capture baseline evidence without changing the model's tool or retry choices."""
+"""모델 요청, 도구 실행과 외부 API 호출을 기록한다."""
 
 from __future__ import annotations
 
@@ -17,16 +17,17 @@ from uuid import uuid4
 from agents import RunHooks
 from pydantic import BaseModel
 
-from call_cost import estimate_cost, summarize_costs
+from . import CACHE_ROOT, HARNESS_ROOT
+from .call_cost import estimate_cost, summarize_costs
 
 
-BASE_DIR = Path(__file__).resolve().parent
-LOG_DIR = BASE_DIR / ".cache" / "run-logs"
+LOG_DIR = CACHE_ROOT / "run-logs"
 SOURCE_FILES = (
-    "main.py", "run_record.py", "call_cost.py", "kis.py", "subscription_schedule.py",
-    "filing_index.py", ".python-version", "pyproject.toml", "uv.lock",
+    "main.py", "runtime/__init__.py", "runtime/run_record.py", "runtime/call_cost.py",
+    "tools/__init__.py", "tools/kis.py", "tools/subscription_schedule.py", "tools/filing_index.py",
+    ".python-version", "pyproject.toml", "uv.lock",
 )
-_active: ContextVar[RunRecord | None] = ContextVar("baseline_run", default=None)
+_active: ContextVar[RunRecord | None] = ContextVar("harness_run", default=None)
 
 
 def _now():
@@ -81,11 +82,11 @@ class RunRecord(RunHooks):
         self.model_started = None
         self.path = Path(log_dir) / f"{self.started:%Y%m%d-%H%M%S}-{uuid4().hex}.json"
         self.report = {
-            "started_at": self.started.isoformat(), "variant": "baseline", "user_id": user_id,
+            "started_at": self.started.isoformat(), "variant": "harness", "user_id": user_id,
             "request": question, "scenario": scenario, "expected_behavior": expected_behavior,
             "model": model, "state_before": None, "state_after": None,
             "events": self.events, "final_answer": None, "stop_reason": None,
-            "source_sha256": {name: hashlib.sha256((BASE_DIR / name).read_bytes()).hexdigest()
+            "source_sha256": {name: hashlib.sha256((HARNESS_ROOT / name).read_bytes()).hexdigest()
                               for name in SOURCE_FILES},
         }
 
