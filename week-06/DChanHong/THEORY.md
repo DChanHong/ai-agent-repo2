@@ -11,3 +11,9 @@
 Claude Code에 GitHub MCP 서버를 연결하면 “이 저장소의 열린 이슈를 보여줘”라고 요청할 수 있으며, 연결된 깃허브 계정의 권한에 따라 제한 될 수 있습니다.
 
 [Claude Code 공식 문서 · GitHub 연결 사례](https://code.claude.com/docs/en/mcp#example-connect-to-github-for-code-reviews)
+
+**[ 작업 맥락과 기억 ]**
+
+OpenAI Agents SDK에서 SQLiteSession을 사용하면 대화 기록이 세션별로 저장됩니다. 같은 세션에서 후속 질문을 보내면 SDK가 이전 대화 기록을 새 질문과 함께 모델에 전달해 대화의 맥락을 이어갈 수 있습니다.
+
+[OpenAI Agents SDK 공식 문서 · 세션](https://openai.github.io/openai-agents-python/ko/sessions/)
