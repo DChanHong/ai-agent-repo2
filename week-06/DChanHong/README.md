@@ -144,12 +144,73 @@
 
 ### 구현한 기능과 코드 위치
 
-| 기능 | 구현한 동작 | 코드 위치 |
-|---|---|---|
-| 사용자별 기억 복원 | 요청이 시작되면 SQLite에서 현재 사용자 ID의 마지막 분석을 읽습니다. 기록이 있으면 이전 분석과 현재 질문을 별도 메시지로 모델에 전달합니다. 처음 방문한 사용자는 현재 질문만 전달합니다. | [요청 처리와 모델 입력 구성](harness/main.py#L65) |
-| 분석 검증과 저장 | 모델이 제시한 종목명과 공시 접수번호를 실제 도구 결과와 대조합니다. 새 인용문은 해당 PDF 쪽의 검색 결과에서 확인한 경우에만 근거로 저장합니다. 종목을 확정하지 못하면 이전 기억을 유지하고, 먼저 시작한 요청이 늦게 끝나도 최신 분석을 덮어쓰지 않습니다. | [근거 검증과 SQLite 저장](harness/runtime/memory.py#L61) |
-| 동일 입력 재시도 | 일정 조회와 공시 검색에 공통 재시도 함수를 적용했습니다. 일시 오류가 발생하면 모델이 선택한 도구와 입력을 그대로 사용합니다. 같은 조회가 최초 시도를 포함해 3회 모두 실패하면 해당 조회를 중단합니다. | [재시도 처리](harness/runtime/retry.py#L100) · [일정 도구](harness/tools/subscription_schedule.py#L71) · [공시 도구](harness/tools/filing_index.py#L117) |
-| 요청 전체의 실행 한도 | 모델의 추가 조회와 자동 재시도는 실행할 때마다 같은 한도에서 1회를 사용합니다. 6회째에 확보한 근거로 답하면 정상 종료합니다. 7번째 실행을 시도하면 외부 전송 전에 차단하고 종료 이유를 `request_tool_limit`으로 기록합니다. | [한도 확인과 차단](harness/runtime/retry.py#L60) · [종료 이유 기록](harness/runtime/run_record.py#L196) |
+<table>
+  <thead>
+    <tr>
+      <th scope="col" width="180">기능</th>
+      <th scope="col">구현한 동작</th>
+      <th scope="col" width="210">코드 위치</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <th scope="row">사용자별 기억 복원</th>
+      <td>
+        <ul>
+          <li>요청 시작 시 SQLite에서 현재 사용자 ID의 마지막 분석 조회.</li>
+          <li>기록이 있으면 이전 분석과 현재 질문을 별도 메시지로 전달.</li>
+          <li>첫 방문이면 현재 질문만 전달.</li>
+        </ul>
+      </td>
+      <td>
+        <a href="harness/main.py#L65">요청 처리와 모델 입력 구성</a>
+      </td>
+    </tr>
+    <tr>
+      <th scope="row">분석 검증과 저장</th>
+      <td>
+        <ul>
+          <li>종목명과 공시 접수번호를 실제 도구 결과와 대조.</li>
+          <li>해당 PDF 쪽의 검색 결과에서 확인한 인용문만 근거로 저장.</li>
+          <li>종목을 확정하지 못하면 이전 기억 유지.</li>
+          <li>요청 번호를 확인해 늦게 끝난 이전 요청의 덮어쓰기 방지.</li>
+        </ul>
+      </td>
+      <td>
+        <a href="harness/runtime/memory.py#L61">근거 검증과 SQLite 저장</a>
+      </td>
+    </tr>
+    <tr>
+      <th scope="row">동일 입력 재시도</th>
+      <td>
+        <ul>
+          <li>일정 조회와 공시 검색에 공통 재시도 함수 적용.</li>
+          <li>일시 오류가 발생하면 같은 도구와 입력으로 재시도.</li>
+          <li>같은 조회가 최초 시도를 포함해 3회 모두 실패하면 해당 조회 중단.</li>
+        </ul>
+      </td>
+      <td>
+        <a href="harness/runtime/retry.py#L100">재시도 처리</a><br>
+        <a href="harness/tools/subscription_schedule.py#L71">일정 도구</a><br>
+        <a href="harness/tools/filing_index.py#L117">공시 도구</a>
+      </td>
+    </tr>
+    <tr>
+      <th scope="row">요청 전체의 실행 한도</th>
+      <td>
+        <ul>
+          <li>모델의 추가 조회와 자동 재시도를 실행할 때마다 요청 한도에서 1회 차감.</li>
+          <li>6회 실행 후 추가 조회 없이 답하면 정상 종료.</li>
+          <li>7번째 시도는 외부 전송 전에 차단하고 종료 이유를 <code>request_tool_limit</code>으로 기록.</li>
+        </ul>
+      </td>
+      <td>
+        <a href="harness/runtime/retry.py#L60">한도 확인과 차단</a><br>
+        <a href="harness/runtime/run_record.py#L196">종료 이유 기록</a>
+      </td>
+    </tr>
+  </tbody>
+</table>
 
 실행 JSON에서는 **모델이 도구를 요청한 횟수**, **자동 재시도를 포함한 도구 실행 시도 횟수**, **실제 외부 API 전송 횟수**를 각각 확인할 수 있습니다. 예를 들어 전송 전에 타임아웃을 주입하면 일정 도구를 세 번 시도해도 KIS 전송은 0회입니다. [실행 기록 집계](harness/runtime/run_record.py#L205) · [지속 타임아웃 실행 기록](output/01-하네스-중간판/harness/persistent-timeout.json)
 
