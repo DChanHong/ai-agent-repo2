@@ -12,14 +12,69 @@
 - **작업 맥락과 기억 (적용할 묶음)** — 사용자별로 마지막 분석 종목과 공시 근거를 저장하고, “그 종목”이라는 후속 질문에서 직전 분석 복원
 - **실행 통제 (적용할 묶음)** — 일시 오류 발생 시 같은 입력으로 재시도하고, 자동 재시도를 포함한 전체 도구 실행 횟수를 요청당 최대 6회로 제한
 
-| 항목 | 실행 조건 |
-|---|---|
-| 실행 환경 | 터미널에서 Python 3.13.2와 uv를 사용합니다. `harness/main.py`에서 OpenAI Agents SDK를 통해 `gpt-6-luna`를 호출합니다. |
-| 도구 선택 | 모델이 질문과 직전 조회 결과를 보고 다음에 쓸 도구와 입력을 고릅니다. |
-| 청약 일정 조회 | [find_subscription_candidates](harness/tools/subscription_schedule.py#L29)는 지정한 기간의 KIS 일반청약 일정을 조회합니다. 전체 후보 또는 가장 먼저 마감하는 한 종목을 반환하며, 공시 접수번호를 특정하면 함께 제공합니다. |
-| 공시 근거 검색 | [search_filing](harness/tools/filing_index.py#L88)은 접수번호와 질문을 받아, 로컬에 색인한 해당 공시 PDF에서 관련 구절을 최대 5개 찾아 쪽수와 함께 반환합니다. |
-| 유지할 상태 | 사용자 ID별로 마지막 분석의 종목명, 공시 접수번호, 확인한 근거와 보류 사유를 SQLite에 저장합니다. 다음 요청에서는 해당 사용자의 분석을 복원해 현재 질문과 함께 모델에 전달합니다. |
-| 오류와 중단 조건 | 일시 오류가 발생하면 같은 도구와 입력으로 최초 시도 포함 최대 3회까지 시도합니다. 모델의 추가 조회와 자동 재시도를 합쳐 요청당 최대 6회까지 도구를 실행합니다. 7번째 시도는 실행 전에 차단하고, 확보한 근거로 답할 수 없는 판단은 보류합니다. |
+<table>
+  <thead>
+    <tr><th scope="col" width="160">항목</th><th scope="col">실행 조건</th></tr>
+  </thead>
+  <tbody>
+    <tr>
+      <th scope="row">실행 환경</th>
+      <td>
+        <ul>
+          <li>터미널에서 Python 3.13.2와 uv로 실행.</li>
+          <li><code>harness/main.py</code>에서 OpenAI Agents SDK로 <code>gpt-6-luna</code> 호출.</li>
+        </ul>
+      </td>
+    </tr>
+    <tr>
+      <th scope="row">도구 선택</th>
+      <td>
+        <ul>
+          <li>모델이 사용자 질문과 직전 조회 결과를 바탕으로 다음 도구와 입력 선택.</li>
+        </ul>
+      </td>
+    </tr>
+    <tr>
+      <th scope="row">청약 일정 조회</th>
+      <td>
+        <ul>
+          <li><a href="harness/tools/subscription_schedule.py#L29"><code>find_subscription_candidates</code></a>로 지정한 기간의 한국투자증권(KIS) 일반청약 일정 조회.</li>
+          <li>요청 조건에 따라 전체 후보 또는 가장 먼저 마감하는 한 종목 반환.</li>
+          <li>공시 접수번호를 특정할 수 있으면 함께 반환.</li>
+        </ul>
+      </td>
+    </tr>
+    <tr>
+      <th scope="row">공시 근거 검색</th>
+      <td>
+        <ul>
+          <li><a href="harness/tools/filing_index.py#L88"><code>search_filing</code></a>에 공시 접수번호와 질문 전달.</li>
+          <li>로컬에 색인한 해당 공시 PDF에서 관련 구절을 최대 5개 찾아 쪽수와 함께 반환.</li>
+        </ul>
+      </td>
+    </tr>
+    <tr>
+      <th scope="row">유지할 상태</th>
+      <td>
+        <ul>
+          <li>사용자별로 마지막 분석의 종목명, 공시 접수번호, 확인한 근거와 보류 사유를 SQLite에 저장.</li>
+          <li>다음 요청에서 해당 사용자의 분석을 복원해 현재 질문과 함께 모델에 전달.</li>
+        </ul>
+      </td>
+    </tr>
+    <tr>
+      <th scope="row">오류와 중단 조건</th>
+      <td>
+        <ul>
+          <li>일시 오류 시 같은 도구와 입력으로 최초 시도 포함 최대 3회 시도.</li>
+          <li>자동 재시도와 모델의 추가 조회를 포함해 요청당 전체 도구 실행을 최대 6회로 제한.</li>
+          <li>7번째 시도는 실행 전에 차단.</li>
+          <li>확보한 근거로 답할 수 없는 판단은 보류.</li>
+        </ul>
+      </td>
+    </tr>
+  </tbody>
+</table>
 
 ### 다섯 하네스 묶음의 필요 여부와 선택 이유
 
