@@ -1,10 +1,10 @@
-"""공개 표준 단가와 호출별 사용량으로 기준선 실행 비용을 추산한다."""
+"""응답의 처리 등급과 토큰 사용량으로 모델 및 임베딩 비용을 추산한다."""
 
 from collections import defaultdict
 from decimal import Decimal
 
 
-CHECKED_ON = "2026-12-05"
+CHECKED_ON = "2026-12-12"
 PRICING = "https://developers.openai.com/api/docs/pricing"
 EMBEDDING_PRICING = "https://developers.openai.com/api/docs/models/text-embedding-3-small"
 
@@ -18,6 +18,7 @@ def estimate_cost(
     output_tokens: int | None = None,
     cache_write_tokens: int | None = None,
     cache_write_12h_tokens: int | None = None,
+    service_tier: str | None = "default",
     sent: bool = True,
 ) -> dict:
     if not sent:
@@ -34,6 +35,8 @@ def estimate_cost(
         tokens = {"input": input_tokens}
         source = EMBEDDING_PRICING
     else:
+        if service_tier not in ("default", "standard", "flex"):
+            return {**unknown, "currency": "USD", "reason": "실제 모델 처리 등급의 단가 미확인"}
         if cached_input_tokens is None or output_tokens is None:
             return {**unknown, "currency": "USD", "reason": "출력 또는 캐시 입력 사용량 미확인"}
 
@@ -56,6 +59,8 @@ def estimate_cost(
             "cache_write_12h": Decimal("0.25"),
             "output": Decimal("0.50"),
         }
+        if service_tier == "flex":
+            rates = {kind: rate / 2 for kind, rate in rates.items()}
         if input_tokens > 272_000:
             for kind in rates:
                 rates[kind] *= Decimal("1.5") if kind == "output" else 2
@@ -66,7 +71,7 @@ def estimate_cost(
         "status": "estimated",
         "amount": float(amount),
         "currency": "USD",
-        "basis": "standard text, synchronous, global endpoint",
+        "basis": f"{'flex' if service_tier == 'flex' else 'standard'} text, synchronous, global endpoint",
         "tokens_by_rate": tokens,
         "rates_per_million": {kind: float(rate) for kind, rate in rates.items()},
         "pricing_source": source,

@@ -95,7 +95,8 @@ class RunTraceExporter:
                 attributes = {**session, **_metadata(
                     turn=turn, status=status, status_code=event.get("status_code"), retry=event.get("retry"),
                     retry_after_seconds=event.get("retry_after_seconds"), request_attempt=attempt,
-                    stop_reason=event.get("stop_reason"),
+                    stop_reason=event.get("stop_reason"), requested_tier=event.get("requested_tier"),
+                    actual_tier=event.get("actual_tier"), verbosity=event.get("verbosity"),
                 )}
                 parent = root
                 span_type = "span"

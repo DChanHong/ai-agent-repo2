@@ -1,6 +1,7 @@
 import argparse
 import json
 import re
+from functools import partial
 from time import perf_counter
 
 import chromadb
@@ -110,6 +111,22 @@ def _ordered_chunks(records):
     return sorted(zip(records["ids"], records["metadatas"], records["documents"], strict=True), key=position)
 
 
+def _price_table_evidence(collection, receipt_no):
+    band_label = r"(?:희망\s*공모|공모\s*희망)\s*가(?:액)?"
+    records = collection.get(where={"receipt_no": receipt_no}, where_document={"$regex": band_label},
+                             include=["documents", "metadatas"])
+    won = r"(\d[\d,]*)\s*원"
+    tables = {}
+    for _, metadata, text in _ordered_chunks(records):
+        band = re.search(band_label + r"\s*" + won + r"\s*[~～∼–-]\s*" + won, text)
+        price = re.search(r"(?m)^\s*(?:주당\s*)?확정\s*공모\s*가(?:액)?\s*" + won, text)
+        if band and price:
+            amounts = tuple(value.replace(",", "") for value in (*band.groups(), price.group(1)))
+            tables.setdefault(amounts, {"company": metadata["company"], "page": metadata["page"], "text": text})
+    # 숫자가 일치하는 중복 표는 한 번만 보낸다. 값이 다른 표는 원문과 함께 모두 비교할 수 있게 둔다.
+    return list(tables.values())
+
+
 def _table_evidence(collection, receipt_no, headings):
     matches = collection.get(
         where={"receipt_no": receipt_no},
@@ -152,7 +169,7 @@ def _table_evidence(collection, receipt_no, headings):
     return evidence
 
 
-def search_filing(receipt_no: str, question: str) -> dict:
+def search_filing(receipt_no: str, question: str, *, include_price_table: bool = False) -> dict:
     if not re.fullmatch(r"[0-9]{14}", receipt_no):
         raise ValueError("접수번호는 14자리 숫자로 입력하세요.")
     question = question.strip()
@@ -177,9 +194,12 @@ def search_filing(receipt_no: str, question: str) -> dict:
         if text and text.strip()
     ]
     headings = _requested_tables(question)
-    if headings:
+    needs_price = include_price_table and re.search(r"공모\s*가|공모\s*희망\s*가|희망\s*밴드", question)
+    if headings or needs_price:
         with record_local_operation("chroma.table_context"):
-            tables = _table_evidence(collection, receipt_no, headings)
+            tables = _table_evidence(collection, receipt_no, headings) if headings else []
+            if needs_price:
+                tables.extend(_price_table_evidence(collection, receipt_no))
         included = [(table["page"], " ".join(table["text"].split())) for table in tables]
         evidence = tables + [
             item for item in evidence
@@ -194,9 +214,10 @@ def search_filing(receipt_no: str, question: str) -> dict:
     }
 
 
-def _search_with_retry(call_id, receipt_no, question):
+def _search_with_retry(call_id, receipt_no, question, *, include_price_table=False):
     try:
-        return run_lookup("search_filing", call_id, search_filing, receipt_no=receipt_no, question=question)
+        operation = partial(search_filing, include_price_table=True) if include_price_table else search_filing
+        return run_lookup("search_filing", call_id, operation, receipt_no=receipt_no, question=question)
     except (LookupFailure, ValueError, FileNotFoundError) as exc:
         return {"evidence": [], "issues": [str(exc)]}
     except ChromaError as exc:
@@ -204,7 +225,8 @@ def _search_with_retry(call_id, receipt_no, question):
 
 
 def _search_tool(ctx: ToolContext, receipt_no: str, question: str) -> dict:
-    return _search_with_retry(ctx.tool_call_id, receipt_no, question)
+    include_price_table = ctx.context == "model-cost"
+    return _search_with_retry(ctx.tool_call_id, receipt_no, question, include_price_table=include_price_table)
 
 
 search_filing_tool = function_tool(

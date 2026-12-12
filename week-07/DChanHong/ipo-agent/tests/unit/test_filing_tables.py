@@ -46,6 +46,24 @@ class FilingTableTests(TestCase):
                 embeddings=[vector] * len(rows),
             )
 
+    def test_price_lookup_adds_distinct_price_tables_only_from_selected_filing(self):
+        def row(price):
+            return f"구분  내용\n주당 공모희망가액  10,000원 ~ 12,000원\n확정공모가액  {price}원"
+
+        for receipt, page, price in ((RECEIPT, 70, "12,000"), (RECEIPT, 71, "12,000"),
+                                     (RECEIPT, 72, "11,000"), (OTHER_RECEIPT, 80, "99,000")):
+            self.collection.add(ids=[f"{receipt}-{page}-0"], documents=[row(price)],
+                                metadatas=[{"receipt_no": receipt, "page": page, "company": "예시기업"}],
+                                embeddings=[[0.0, 1.0]])
+
+        def pages(question, enabled):
+            result = filing.search_filing(RECEIPT, question, include_price_table=enabled)
+            return [item["page"] for item in result["evidence"] if item["page"] >= 70]
+
+        self.assertEqual(pages("확정 공모가와 밴드를 확인해줘", True), [70, 72])
+        self.assertEqual(pages("확정 공모가와 밴드를 확인해줘", False), [])
+        self.assertEqual(pages("기관 경쟁률", True), [])
+
     def test_institutional_reaction_returns_ordered_rows_from_the_same_filing(self):
         question = "그 종목의 기관 반응은 어땠어?"
         result = filing.search_filing(RECEIPT, question)
