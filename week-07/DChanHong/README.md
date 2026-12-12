@@ -76,3 +76,55 @@
 
   - 답변 작성 단계에 `verbosity="low"`를 적용해 간결한 출력을 요청. [응답 길이 설정](./ipo-agent/main.py#L68)
   - 수요예측 표의 참여 신청 수는 **건**으로 표시하고, 고유 기관 수를 확인한 경우에만 **곳**으로 표시하도록 지시문을 보완. [수요예측 단위 지시문](./ipo-agent/main.py#L77)
+
+## 3. 설치·실행 방법과 환경변수
+
+### 설치
+
+Python 3.13과 `uv`를 사용합니다. 저장소 루트에서 실행합니다.
+
+```bash
+cd week-07/DChanHong/ipo-agent
+uv sync --frozen
+```
+
+공시 검색에는 기존 Chroma 인덱스를 사용합니다. 이 폴더의 `.cache/chroma/`에 인덱스를 두고, 기준선도 같은 인덱스를 사용하도록 처음 한 번 연결합니다. 인덱스가 없다면 5주차 안내에 따라 생성합니다. [공시 PDF 인덱스 생성 방법](https://github.com/DChanHong/ai-agent-repo2/blob/b4b78822f88577f7c252e4a7c5692e75db49b220/week-05/DChanHong/README.md#설치-및-실행)
+
+```bash
+mkdir -p ../baseline/.cache
+test -e ../baseline/.cache/chroma || ln -s ../../ipo-agent/.cache/chroma ../baseline/.cache/chroma
+```
+
+### 환경변수
+
+처음 설정할 때는 `ipo-agent/.env.example`을 같은 폴더의 `.env`로 복사하고 값을 입력합니다. 기준선과 최종 구성은 같은 파일을 사용합니다. [환경변수 예시 파일](./ipo-agent/.env.example)
+
+| 환경변수 이름 | 용도 |
+|---|---|
+| `OPENAI_API_KEY` | OpenAI 모델 호출과 공시 검색어 임베딩 생성 |
+| `KIS_APP_KEY` | 한국투자증권 실전 API 인증에 사용하는 앱 키 |
+| `KIS_APP_SECRET` | 한국투자증권 실전 API 인증에 사용하는 앱 시크릿 |
+| `LANGFUSE_PUBLIC_KEY` | Trace를 전송할 Langfuse 프로젝트의 공개 키 |
+| `LANGFUSE_SECRET_KEY` | Langfuse 프로젝트의 Trace 전송 인증용 비밀 키 |
+| `LANGFUSE_BASE_URL` | Langfuse 프로젝트가 있는 서버의 기본 URL |
+
+### 실행
+
+같은 질문으로 기준선과 최종 Standard 구성을 각각 실행합니다.
+
+```bash
+question='2026년 11월 2~6일 일반청약 중 가장 먼저 마감하는 공모주 하나를 골라줘. 그 종목의 기관 반응은 어땠어?'
+
+# 개선 전
+uv run --frozen --env-file .env python ../baseline/main.py "$question" \
+  --stage baseline --comparison-id demo --scenario normal \
+  --user-id demo-a --langfuse --session-id demo-baseline-a
+
+# 개선 후
+uv run --frozen --env-file .env python main.py "$question" \
+  --stage model-cost --comparison-id demo --scenario normal \
+  --user-id demo-a --langfuse --session-id demo-standard-a
+```
+
+- **결과 위치** — `week-07/DChanHong/output/demo/` 아래 `baseline/`과 `model-cost/`에 각각 저장.
+- **후속 질문** — 각 구성에서 같은 사용자·세션 ID를 유지하고 `--scenario follow-up`으로 실행. 빈 대화 상태에서 새 비교를 시작할 때는 새 사용자·세션 ID를 사용. [비교에 사용한 질문과 실행 순서](./results.md#비교-1회차--베이스라인)
