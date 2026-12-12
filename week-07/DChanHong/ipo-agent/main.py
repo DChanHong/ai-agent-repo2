@@ -19,7 +19,7 @@ from tools.subscription_schedule import find_subscription_candidates
 MODEL = "gpt-6-luna"
 LOOKUP_MODEL_SETTINGS = ModelSettings(
     preserve_raw_usage=True,
-    extra_args={"service_tier": "flex"},
+    extra_args={"service_tier": "default"},
 )
 MAX_TURNS = 12
 EXPECTATIONS = {

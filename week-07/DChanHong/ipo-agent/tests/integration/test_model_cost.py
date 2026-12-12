@@ -18,26 +18,25 @@ class ModelCostTests(IsolatedAsyncioTestCase):
         schedule = {"event": "tool_call", "name": "find_subscription_candidates", "status": "completed",
                     "result": {"candidates": [{"receipt_no": "20261201000001"}]}}
         with patch.object(OpenAIResponsesModel, "get_response", new_callable=AsyncMock) as send:
-            async def tier(tools):
+            async def call_settings(tools):
                 await model.get_response(None, "test", settings, tools)
                 resolved = send.await_args.args[2]
-                tier = resolved.extra_args["service_tier"]
-                self.assertEqual(resolved.verbosity, "low" if tier == "default" else None)
-                return tier
+                self.assertEqual(resolved.extra_args["service_tier"], "default")
+                return resolved.tool_choice, resolved.verbosity
 
-            self.assertEqual(await tier([]), "default")
-            self.assertEqual(await tier(agent.tools), "flex")
+            self.assertEqual(await call_settings([]), (None, "low"))
+            self.assertEqual(await call_settings(agent.tools), ("required", None))
             record.events.append(schedule)
-            self.assertEqual(await tier(agent.tools), "flex")
+            self.assertEqual(await call_settings(agent.tools), ("required", None))
             record.events.append({"event": "tool_call", "name": "search_filing"})
-            self.assertEqual(await tier(agent.tools), "default")
+            self.assertEqual(await call_settings(agent.tools), (None, "low"))
             record.events.clear()
             record.report["request"] = "다음 주 청약 일정 조회 방법을 알려줘"
-            self.assertEqual(await tier(agent.tools), "default")
+            self.assertEqual(await call_settings(agent.tools), (None, "low"))
             record.report["request"] = "그 종목의 확정 공모가는 얼마야?"
-            self.assertEqual(await tier(agent.tools), "default")
+            self.assertEqual(await call_settings(agent.tools), (None, "low"))
             record.report["state_before"] = {"company": "예시기업"}
-            self.assertEqual(await tier(agent.tools), "default")
+            self.assertEqual(await call_settings(agent.tools), (None, "low"))
 
     def test_reported_tier_prices_cached_and_uncached_usage(self):
         usage = dict(service="model", model="gpt-6-luna", input_tokens=2000,
