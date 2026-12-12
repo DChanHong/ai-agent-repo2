@@ -6,11 +6,16 @@ from unittest.mock import patch
 
 from agents import Model, ModelResponse, RunConfig, Runner, Usage
 from openai.types.responses import ResponseFunctionToolCall, ResponseOutputMessage, ResponseOutputText
+from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
 from main import agent, run_question
 from prompts.instructions import AGENT_INSTRUCTIONS, BUDGET_FINAL_INSTRUCTIONS
 from runtime.memory import AnalysisAnswer, AnalysisUpdate
 from runtime.retry import TransientLookupError
+from runtime.run_record import record_api_call, record_local_operation
+from runtime.tracing import RunTraceExporter
 from tools.subscription_schedule import SubscriptionSchedule
 
 
@@ -36,8 +41,9 @@ def final_message(answer):
 
 
 class ScriptedModel(Model):
-    def __init__(self, turns):
+    def __init__(self, turns, raw_usage=None):
         self.turns = iter(turns)
+        self.raw_usage = raw_usage
         self.available_tools = []
         self.instructions = []
         self.last_input = None
@@ -49,7 +55,7 @@ class ScriptedModel(Model):
         output = next(self.turns, None)
         if output is None:
             raise AssertionError("예정한 최종 응답 후 모델이 다시 호출됐습니다.")
-        return ModelResponse(output=output, usage=Usage(), response_id=None)
+        return ModelResponse(output=output, usage=Usage(), response_id=None, raw_usage=self.raw_usage)
 
     def stream_response(self, *args, **kwargs):
         raise AssertionError("오프라인 테스트에서 스트리밍을 요청했습니다.")
@@ -65,9 +71,9 @@ class RequestBudgetTests(IsolatedAsyncioTestCase):
                                 side_effect=AssertionError("예상 밖의 실제 인덱스 접근")))
         self.enterContext(patch("runtime.retry.time.sleep"))
 
-    async def run_turns(self, turns, answer=None, **run_options):
+    async def run_turns(self, turns, answer=None, *, raw_usage=None, **run_options):
         answer = answer or AnalysisAnswer(answer="최종 응답", analysis=None)
-        model = ScriptedModel([*turns, [final_message(answer)]])
+        model = ScriptedModel([*turns, [final_message(answer)]], raw_usage)
 
         async def invoke(inputs, record):
             result = await Runner.run(
@@ -81,6 +87,49 @@ class RequestBudgetTests(IsolatedAsyncioTestCase):
         report = json.loads(path.read_text(encoding="utf-8"))
         self.assertEqual(report["actual_api_calls"], {})
         return report, model
+
+    async def test_trace_groups_runs_and_links_retry_embedding_and_chroma(self):
+        spans = InMemorySpanExporter()
+        provider = TracerProvider()
+        self.addCleanup(provider.shutdown)
+        provider.add_span_processor(SimpleSpanProcessor(spans))
+        trace = RunTraceExporter(provider.get_tracer("ipo-agent"))
+
+        def filing(**kwargs):
+            record_api_call("openai", "embedding", elapsed_seconds=0.01, sent=False)
+            with record_local_operation("chroma.query"):
+                return self.filing.return_value
+
+        self.schedule.side_effect = TransientLookupError("모의 일정 조회 타임아웃")
+        lookup = tool_call("find_subscription_candidates", "schedule", start="2026-01-01", end="2026-01-03")
+        report, _ = await self.run_turns(
+            [[lookup], [filing_call(0)]], tool_limit=3, session_id="baseline-dialogue", trace_export=trace,
+            raw_usage={"input_tokens": 1500, "output_tokens": 10, "input_tokens_details": {"cached_tokens": 1200}},
+        )
+        self.filing.side_effect = filing
+        second, _ = await self.run_turns([[filing_call(0)]], session_id="baseline-dialogue", trace_export=trace)
+        self.assertNotEqual(report["langfuse_trace_id"], second["langfuse_trace_id"])
+        by_trace = {}
+        for span in spans.get_finished_spans():
+            self.assertEqual(span.attributes["session.id"], "baseline-dialogue")
+            by_trace.setdefault(f"{span.context.trace_id:032x}", []).append(span)
+        first_spans = by_trace[report["langfuse_trace_id"]]
+        root, = [span for span in first_spans if span.parent is None]
+        self.assertEqual(root.name, "ipo-agent.run")
+        self.assertEqual(json.loads(root.attributes["langfuse.observation.output"])["stop_reason"], "request_tool_limit")
+        model = next(span for span in first_spans if span.name == "model.call")
+        self.assertEqual(json.loads(model.attributes["langfuse.observation.usage_details"]),
+                         {"input": 300, "output": 10, "cache_read_input_tokens": 1200})
+        schedule, = [span for span in first_spans if span.name == "find_subscription_candidates"]
+        attempts = [span for span in first_spans if span.name == "lookup_attempt"]
+        self.assertEqual(len(attempts), 3)
+        self.assertTrue(all(span.parent.span_id == schedule.context.span_id for span in attempts))
+        self.assertEqual(sum(span.attributes["langfuse.observation.metadata.retry"] == "true" for span in attempts), 2)
+        self.assertNotIn("모의 일정 조회 타임아웃", str([span.attributes for span in first_spans]))
+        second_spans = {span.name: span for span in by_trace[second["langfuse_trace_id"]]}
+        attempt_span = second_spans["lookup_attempt"]
+        for name in ("chroma.query", "openai.embedding"):
+            self.assertEqual(second_spans[name].parent.span_id, attempt_span.context.span_id)
 
     async def test_default_budget_allows_nine_attempts_and_blocks_after_ten(self):
         report, _ = await self.run_turns([[filing_call(i) for i in range(9)]])

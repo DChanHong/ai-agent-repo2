@@ -4,7 +4,7 @@
 /.codex/
 
 # Raw traces and execution logs
-/_local/
+/output/
 
 # Local Week 6 backup
 /week6-backup/

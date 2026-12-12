@@ -8,6 +8,7 @@ import os
 import re
 import subprocess
 from collections import Counter
+from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -18,19 +19,32 @@ from uuid import uuid4
 from agents import RunHooks
 from pydantic import BaseModel
 
-from . import CACHE_ROOT, HARNESS_ROOT
+from . import HARNESS_ROOT
 from .call_cost import estimate_cost, summarize_costs
 
 
-LOG_DIR = CACHE_ROOT / "run-logs"
+OUTPUT_DIR = HARNESS_ROOT.parent / "output"
+COMPARISON_STAGES = ("baseline", "prompt-caching", "model-cost")
+RUN_STAGES = ("manual", "smoke", *COMPARISON_STAGES)
 SOURCE_FILES = (
     "main.py", "prompts/__init__.py", "prompts/instructions.py",
     "runtime/__init__.py", "runtime/run_record.py", "runtime/call_cost.py", "runtime/memory.py", "runtime/retry.py",
+    "runtime/tracing.py",
     "tools/__init__.py", "tools/kis.py", "tools/subscription_schedule.py", "tools/filing_index.py",
     ".python-version", "pyproject.toml", "uv.lock",
 )
 _active: ContextVar[RunRecord | None] = ContextVar("harness_run", default=None)
 current_lookup_attempt = ContextVar("current_lookup_attempt", default=None)
+
+
+def run_output_dir(stage, comparison_id=None):
+    if stage in COMPARISON_STAGES:
+        if not comparison_id or not re.fullmatch(r"[\w-]+", comparison_id):
+            raise ValueError(f"{stage}에는 문자·숫자·밑줄·하이픈으로 된 --comparison-id가 필요합니다.")
+        return OUTPUT_DIR / comparison_id / stage
+    if stage not in RUN_STAGES or comparison_id is not None:
+        raise ValueError("비교 회차는 baseline, prompt-caching, model-cost 단계에서만 지정합니다.")
+    return OUTPUT_DIR / stage
 
 
 def _now():
@@ -53,6 +67,23 @@ def record_lookup_event(kind, details, **fields):
         event["turn"] = len(record.model_calls)
         record.events.append(event)
     return event
+
+
+@contextmanager
+def record_local_operation(name):
+    attempt = current_lookup_attempt.get()
+    parent = {key: attempt[key] for key in ("call_id", "request_attempt")} if attempt else {}
+    event = record_lookup_event("local_operation", {"name": name, **parent}, status="started")
+    started = perf_counter()
+    try:
+        yield
+    except Exception:
+        event["status"] = "error"
+        raise
+    else:
+        event["status"] = "completed"
+    finally:
+        event["elapsed_seconds"] = round(perf_counter() - started, 4)
 
 
 def _arguments(raw):
@@ -92,7 +123,8 @@ def record_api_call(service: str, operation: str, *, elapsed_seconds: float,
 
 class RunRecord(RunHooks):
     def __init__(self, question, user_id, scenario, model="gpt-6-luna", *,
-                 expected_behavior=None, log_dir=LOG_DIR):
+                 expected_behavior=None, log_dir=None, session_id=None, trace_export=None,
+                 stage="manual", comparison_id=None):
         self.model = model
         self.started = _now()
         self.started_clock = perf_counter()
@@ -101,8 +133,13 @@ class RunRecord(RunHooks):
         self.api_calls = []
         self.active_tools = {}
         self.model_started = None
-        self.path = Path(log_dir) / f"{self.started:%Y%m%d-%H%M%S}-{uuid4().hex}.json"
+        self.trace_export = trace_export
+        run_id = uuid4().hex
+        directory = Path(log_dir) if log_dir is not None else run_output_dir(stage, comparison_id)
+        scenario_label = re.sub(r"[^\w-]+", "-", scenario).strip("-") or "run"
+        self.path = directory / f"{scenario_label}-{run_id}.json"
         self.report = {
+            "run_id": run_id, "session_id": session_id, "stage": stage, "comparison_id": comparison_id,
             "started_at": self.started.isoformat(), "variant": "harness", "user_id": user_id,
             "request": question, "scenario": scenario, "expected_behavior": expected_behavior,
             "model": model, "state_before": None, "state_after": None,
@@ -217,6 +254,11 @@ class RunRecord(RunHooks):
             actual_api_calls=dict(Counter(e["service"] for e in self.api_calls if e["sent"])),
             cost_summary=summarize_costs(self.api_calls),
         )
+        if self.trace_export is not None:
+            try:
+                self.report["langfuse_trace_id"] = self.trace_export(self.report)
+            except Exception as exc:
+                self.report["trace_export_error"] = type(exc).__name__
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with NamedTemporaryFile("w", encoding="utf-8", dir=self.path.parent, delete=False) as out:
             try:

@@ -9,7 +9,7 @@ from openai import AsyncOpenAI, DefaultAsyncHttpxClient
 from prompts.instructions import AGENT_INSTRUCTIONS, BUDGET_FINAL_INSTRUCTIONS
 from runtime.memory import DB_PATH, AnalysisAnswer, MemoryStore, analysis_to_save, verified_evidence
 from runtime.retry import MAX_TOOL_CALLS, lookup_tools_enabled, retry_scope
-from runtime.run_record import LOG_DIR, RunRecord
+from runtime.run_record import RUN_STAGES, RunRecord, run_output_dir
 from tools.filing_index import search_filing_tool
 from tools.kis import schedule_fault
 from tools.subscription_schedule import find_subscription_candidates
@@ -88,12 +88,14 @@ async def invoke_agent(inputs, record):
 
 async def run_question(
     question: str, user_id: str, scenario: str, *,
-    db_path=DB_PATH, log_dir=LOG_DIR, invoke=invoke_agent, tool_limit=MAX_TOOL_CALLS,
+    db_path=DB_PATH, log_dir=None, invoke=invoke_agent, tool_limit=MAX_TOOL_CALLS,
+    session_id=None, trace_export=None, stage="manual", comparison_id=None,
 ):
     record = RunRecord(
         question=question, user_id=user_id, scenario=scenario, model=MODEL,
         expected_behavior=EXPECTATIONS.get(scenario, "사용자 요청에 근거를 들어 답한다."),
-        log_dir=log_dir,
+        log_dir=log_dir, session_id=session_id, trace_export=trace_export,
+        stage=stage, comparison_id=comparison_id,
     )
     fault = scenario if scenario in {"first-timeout", "persistent-timeout"} else "none"
     try:
@@ -125,5 +127,30 @@ if __name__ == "__main__":
     parser.add_argument("--scenario", choices=["manual", *EXPECTATIONS], default="manual")
     parser.add_argument("--tool-limit", type=int, choices=range(1, MAX_TOOL_CALLS + 1),
                         default=MAX_TOOL_CALLS, help="요청당 조회 시도 한도 (기본: %(default)s회)")
+    parser.add_argument("--langfuse", action="store_true", help="실행 기록을 Langfuse Trace로 전송")
+    parser.add_argument("--session-id", help="대화에 속한 실행을 묶을 ID (Langfuse 사용 시 필수)")
+    parser.add_argument("--stage", choices=RUN_STAGES, default="manual", help="실행 결과를 저장할 단계")
+    parser.add_argument("--comparison-id", help="비교 회차 폴더 이름 (예: comparison-01)")
     args = parser.parse_args()
-    asyncio.run(run_question(args.question, args.user_id, args.scenario, tool_limit=args.tool_limit))
+    try:
+        log_dir = run_output_dir(args.stage, args.comparison_id)
+    except ValueError as exc:
+        parser.error(str(exc))
+    if args.langfuse and not (args.session_id and args.session_id.strip() == args.session_id
+                              and len(args.session_id) <= 200):
+        parser.error("--langfuse에는 1~200자의 --session-id가 필요합니다.")
+    client = trace_export = None
+    if args.langfuse:
+        from runtime.tracing import create_langfuse_exporter
+
+        try:
+            client, trace_export = create_langfuse_exporter()
+        except ValueError as exc:
+            parser.error(str(exc))
+    try:
+        asyncio.run(run_question(args.question, args.user_id, args.scenario, tool_limit=args.tool_limit,
+                                 session_id=args.session_id, trace_export=trace_export, log_dir=log_dir,
+                                 stage=args.stage, comparison_id=args.comparison_id))
+    finally:
+        if client is not None:
+            client.shutdown()

@@ -15,7 +15,7 @@ from runtime import CACHE_ROOT
 from runtime.retry import (
     LookupFailure, TransientLookupError, is_retry, lookup_tools_enabled, retry_after_seconds, run_lookup,
 )
-from runtime.run_record import record_api_call
+from runtime.run_record import record_api_call, record_local_operation
 
 
 DB_DIR = CACHE_ROOT / "chroma"
@@ -96,12 +96,14 @@ def search_filing(receipt_no: str, question: str) -> dict:
 
     client = chromadb.PersistentClient(path=str(DB_DIR))
     collection = client.get_collection(name=COLLECTION_NAME, embedding_function=None)
-    matches = collection.query(
-        query_embeddings=[_embed_question(question)],
-        where={"receipt_no": receipt_no},
-        n_results=5,
-        include=["documents", "metadatas"],
-    )
+    embedding = _embed_question(question)
+    with record_local_operation("chroma.query"):
+        matches = collection.query(
+            query_embeddings=[embedding],
+            where={"receipt_no": receipt_no},
+            n_results=5,
+            include=["documents", "metadatas"],
+        )
     evidence = [
         {"company": metadata["company"], "page": metadata["page"], "text": text}
         for text, metadata in zip(matches["documents"][0], matches["metadatas"][0], strict=True)
