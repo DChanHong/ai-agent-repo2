@@ -73,5 +73,7 @@ class FilingRetryTests(TestCase):
         self.sleep.assert_called_once_with(2)
         self.assertEqual([call.kwargs["retry"] for call in self.record.call_args_list], [False, True])
         self.assertEqual(self.record.call_args.kwargs["input_tokens"], 1)
-        self.assertEqual(result["evidence"], [{"company": "예시기업", "page": 2, "text": "합계"}])
+        self.assertEqual(result["evidence"], [{
+            "company": "예시기업", "page": 2, "text": "합계", "source_id": filing.source_id(receipt, 2, "합계"),
+        }])
         self.assertEqual(query.call_args.kwargs["where"], {"receipt_no": receipt})

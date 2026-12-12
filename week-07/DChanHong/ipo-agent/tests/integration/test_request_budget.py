@@ -150,7 +150,7 @@ class RequestBudgetTests(IsolatedAsyncioTestCase):
                            end="2026-01-03", first_closing_only=True)
         partial = AnalysisAnswer(answer=f"{COMPANY}를 확인했고 추가 공시 조회는 보류합니다.",
                                  analysis=AnalysisUpdate(company=COMPANY, receipt_no=RECEIPT,
-                                                         as_of=None, evidence=[], pending=["추가 조회 보류"]))
+                                                         as_of=None, source_ids=[], pending=["추가 조회 보류"]))
         report, model = await self.run_turns([
             [lookup], [filing_call(i) for i in range(4)], [filing_call(4)],
         ], partial, tool_limit=6)

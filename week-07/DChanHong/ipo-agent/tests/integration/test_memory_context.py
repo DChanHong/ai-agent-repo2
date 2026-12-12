@@ -6,7 +6,7 @@ from unittest import IsolatedAsyncioTestCase
 from unittest.mock import AsyncMock
 
 from main import run_question
-from runtime.memory import AnalysisAnswer, AnalysisUpdate, Citation, MemoryStore
+from runtime.memory import AnalysisAnswer, AnalysisUpdate, MemoryStore, source_id
 
 
 COMPANY = "예시기업"
@@ -72,6 +72,7 @@ class MemoryContextTests(IsolatedAsyncioTestCase):
     async def test_partial_analysis_saved_then_used_for_filing_search(self):
         pending = "기관 참여 건수는 조회한 자료에서 확인하지 못했습니다."
         quote = "확정 공모가 15,000원"
+        price_id = source_id(RECEIPT, 7, quote)
         price_question = "그 종목의 확정 공모가는 얼마야?"
 
         async def first_request(inputs, record):
@@ -79,7 +80,7 @@ class MemoryContextTests(IsolatedAsyncioTestCase):
                 "start": "2026-01-01", "end": "2026-01-05", "first_closing_only": True,
             }, {"candidates": [{"company": COMPANY, "receipt_no": RECEIPT}], "issues": []})
             return AnalysisAnswer(answer=pending, analysis=AnalysisUpdate(
-                company=COMPANY, receipt_no=RECEIPT, as_of=None, evidence=[], pending=[pending],
+                company=COMPANY, receipt_no=RECEIPT, as_of=None, source_ids=[], pending=[pending],
             ))
 
         async def follow_up(inputs, record):
@@ -96,7 +97,7 @@ class MemoryContextTests(IsolatedAsyncioTestCase):
             })
             return AnalysisAnswer(answer=quote, analysis=AnalysisUpdate(
                 company=COMPANY, receipt_no=RECEIPT, as_of=None,
-                evidence=[Citation(page=7, quote=quote)], pending=[pending],
+                source_ids=[price_id], pending=[pending],
             ))
 
         with TemporaryDirectory() as directory:
@@ -113,7 +114,8 @@ class MemoryContextTests(IsolatedAsyncioTestCase):
             second = await run_question(price_question, "a", "follow-up", invoke=follow_up, **args)
             second_log = json.loads(second.read_text(encoding="utf-8"))
             self.assertEqual(second_log["state_before"], first_log["state_after"])
-            self.assertEqual(second_log["final_answer"], quote)
+            self.assertEqual(second_log["final_answer"],
+                             f"{quote}\n\n공시 근거 · [DART 원문]({second_log['state_after']['source_url']}) · PDF 7쪽")
             self.assertEqual(second_log["actual_api_calls"], {})
             search, = (e for e in second_log["events"] if e.get("name") == "search_filing")
             self.assertEqual(search["arguments"]["receipt_no"], first_log["state_after"]["receipt_no"])
@@ -128,7 +130,7 @@ class MemoryContextTests(IsolatedAsyncioTestCase):
                 self.assertEqual(restored["evidence"], saved["evidence"])
                 return AnalysisAnswer(answer=quote, analysis=AnalysisUpdate(
                     company=COMPANY, receipt_no=RECEIPT, as_of=None,
-                    evidence=[Citation(page=7, quote=quote)], pending=[],
+                    source_ids=[restored["evidence"][0]["source_id"]], pending=[],
                 ))
 
             third = await run_question(price_question, "a", "follow-up", invoke=reuse_evidence, **args)
@@ -138,11 +140,12 @@ class MemoryContextTests(IsolatedAsyncioTestCase):
             self.assertNotIn("memory_issue", third_log)
             self.assertEqual(third_log["state_after"], saved)
 
-            for citations in ([], [Citation(page=7, quote="기관 참여 건수 100건")],
-                              [Citation(page=7, quote=quote), Citation(page=7, quote="기관 참여 건수 100건")]):
-                with self.subTest(citations=citations):
+            unknown = source_id(RECEIPT, 7, "기관 참여 건수 100건")
+            other_filing = source_id("20260101000002", 7, quote)
+            for ids in ([], [unknown], [price_id, unknown], [other_filing]):
+                with self.subTest(ids=ids):
                     answer = AnalysisAnswer(answer="원문 확인 없이 답함", analysis=AnalysisUpdate(
-                        company=COMPANY, receipt_no=RECEIPT, as_of=None, evidence=citations, pending=[],
+                        company=COMPANY, receipt_no=RECEIPT, as_of=None, source_ids=ids, pending=[],
                     ))
                     path = await run_question("기관 참여 건수는?", "a", "follow-up",
                                               invoke=AsyncMock(return_value=answer), **args)
@@ -150,6 +153,7 @@ class MemoryContextTests(IsolatedAsyncioTestCase):
                     self.assertEqual(report["memory_write"], "unchanged")
                     self.assertEqual(report["state_after"], saved)
                     self.assertIn("memory_issue", report)
+                    self.assertNotIn("PDF 7쪽", report["final_answer"])
 
     async def test_unconfirmed_target_preserves_previous_analysis(self):
         previous = {"company": COMPANY, "receipt_no": RECEIPT, "pending": ["기관 반응 미확인"]}
@@ -171,7 +175,7 @@ class MemoryContextTests(IsolatedAsyncioTestCase):
                                       "issues": []}
                             answer = AnalysisAnswer(answer="종목 분석", analysis=AnalysisUpdate(
                                 company="다른기업", receipt_no="20260101000003", as_of=None,
-                                evidence=[], pending=[],
+                                source_ids=[], pending=[],
                             ))
                         await record_tool(record, "find_subscription_candidates", {
                             "start": "2026-01-01", "end": "2026-01-05", "first_closing_only": True,

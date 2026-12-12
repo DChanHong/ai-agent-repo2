@@ -107,14 +107,17 @@ async def run_question(
             output = None
             try:
                 output = await invoke(build_model_input(question, before), record)
-                record.finish(output.answer)
             finally:
                 proposed = analysis_to_save(output, record.events, before, record.report["started_at"])
                 if output is not None and output.analysis is not None and proposed is None:
                     record.report["memory_issue"] = "이번 조회 결과 또는 같은 공시의 검증된 이전 인용으로 분석을 확인하지 못했습니다."
                 status, after = store.finish(user_id, request_no, proposed)
                 record.report.update(memory_write=status, state_after=after)
-            print(output.answer)
+            answer = proposed["last_answer"] if proposed else output.answer
+            if record.report.get("memory_issue"):
+                answer += "\n\n이번 답변의 공시 근거를 검증하지 못했습니다."
+            record.finish(answer)
+            print(answer)
     finally:
         print(f"실행 기록: {record.path}")
     return record.path

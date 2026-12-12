@@ -1,5 +1,6 @@
 """사용자별 마지막 분석을 SQLite에 저장하고 다음 요청에서 복원한다."""
 
+import hashlib
 import json
 import sqlite3
 from contextlib import closing
@@ -13,16 +14,17 @@ from runtime import CACHE_ROOT
 DB_PATH = CACHE_ROOT / "memory.sqlite3"
 
 
-class Citation(BaseModel):
-    page: int
-    quote: str
+def source_id(receipt: str, page: int, text: str) -> str:
+    """같은 공시·쪽·원문 조각은 검색 순서와 공백에 관계없이 같은 ID를 갖는다."""
+    key = f"{receipt}/{page}/{' '.join(text.split())}"
+    return f"p{page}-{hashlib.sha256(key.encode()).hexdigest()[:12]}"
 
 
 class AnalysisUpdate(BaseModel):
     company: str
     receipt_no: str
     as_of: str | None
-    evidence: list[Citation]
+    source_ids: list[str]
     pending: list[str]
 
 
@@ -53,13 +55,19 @@ def _observed_filings(events):
             for item in result.get("evidence", []):
                 pair = (item["company"], receipt)
                 targets.add(pair)
-                key = (*pair, item["page"])
-                excerpts.setdefault(key, []).append((item["text"], event["started_at"]))
+                page = item["page"]
+                quote = item["text"]
+                if quote.strip():
+                    key = source_id(receipt, page, quote)
+                    excerpts.setdefault(pair, {})[key] = {
+                        "source_id": key, "page": page, "quote": quote, "retrieved_at": event["started_at"],
+                    }
     return targets, single_selections, excerpts
 
 
 def verified_evidence(analysis):
-    return [item for item in analysis.get("evidence", []) if item.get("retrieved_at")]
+    return [{**item, "source_id": source_id(analysis["receipt_no"], item["page"], item["quote"])}
+            for item in analysis.get("evidence", []) if item.get("retrieved_at")]
 
 
 def analysis_to_save(output, events, previous, started_at):
@@ -78,7 +86,9 @@ def analysis_to_save(output, events, previous, started_at):
     same_filing = previous and (previous["company"], previous["receipt_no"]) == (company, receipt)
     prior = previous if same_filing else {}
     evidence = verified_evidence(prior)
-    verified_citations = {(e["page"], " ".join(e["quote"].split())) for e in evidence}
+    saved = {item["source_id"]: item for item in evidence}
+    available = {**saved, **excerpts.get((company, receipt), {})}
+    cited_pages = set()
     memory_only = (company, receipt) not in targets
     if output is None:
         pending = [*prior.get("pending", []), "종목 선정 뒤 실행이 중단돼 분석을 마치지 못했습니다."]
@@ -87,34 +97,34 @@ def analysis_to_save(output, events, previous, started_at):
         update = output.analysis
         as_of = update.as_of
         pending = list(update.pending)
+        selected = list(dict.fromkeys(update.source_ids))
+        if any(key not in available for key in selected):
+            return None
         if memory_only:
-            cited = {(citation.page, " ".join(citation.quote.split())) for citation in update.evidence}
             different_filing = any(name == company and number and number != receipt for name, number in targets)
-            if not cited or not cited <= verified_citations or different_filing:
+            if not selected or different_filing:
                 return None
             as_of = prior.get("as_of")
             pending.extend(prior.get("pending", []))
-        for citation in update.evidence:
-            quote = " ".join(citation.quote.split())
-            page = citation.page
-            if (page, quote) in verified_citations:
-                continue
-            chunks = excerpts.get((company, receipt, page), [])
-            retrieved_at = next(
-                (ts for text, ts in chunks if quote and quote in " ".join(text.split())), None
-            )
-            if retrieved_at is None:
-                pending.append(f"PDF {page}쪽의 인용문을 조회한 원문에서 확인하지 못했습니다.")
-            else:
-                evidence.append({"page": page, "quote": citation.quote.strip(), "retrieved_at": retrieved_at})
-                verified_citations.add((page, quote))
+        if not selected and not pending and excerpts.get((company, receipt)):
+            return None
+        for key in selected:
+            item = available[key]
+            cited_pages.add(item["page"])
+            if key not in saved:
+                evidence.append(item)
 
+    source_url = f"https://dart.fss.or.kr/dsaf001/main.do?rcpNo={receipt}"
+    answer = output.answer if output is not None else None
+    if cited_pages:
+        pages = ", ".join(f"{page}쪽" for page in sorted(cited_pages))
+        answer = f"{answer.rstrip()}\n\n공시 근거 · [DART 원문]({source_url}) · PDF {pages}"
     return {
         "company": company, "receipt_no": receipt,
         "as_of": as_of if memory_only else as_of or started_at,
-        "source_url": f"https://dart.fss.or.kr/dsaf001/main.do?rcpNo={receipt}",
+        "source_url": source_url,
         "evidence": evidence, "pending": list(dict.fromkeys(pending)),
-        "last_answer": output.answer if output is not None else None,
+        "last_answer": answer,
     }
 
 

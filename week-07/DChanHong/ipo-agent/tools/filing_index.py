@@ -12,6 +12,7 @@ from openai import APIConnectionError, APIStatusError, APITimeoutError, DefaultH
 
 from prompts.instructions import FILING_SEARCH_TOOL_DESCRIPTION
 from runtime import CACHE_ROOT
+from runtime.memory import source_id
 from runtime.retry import (
     LookupFailure, TransientLookupError, is_retry, lookup_tools_enabled, retry_after_seconds, run_lookup,
 )
@@ -184,6 +185,8 @@ def search_filing(receipt_no: str, question: str) -> dict:
             item for item in evidence
             if not any(item["page"] == page and " ".join(item["text"].split()) in text for page, text in included)
         ]
+    for item in evidence:
+        item["source_id"] = source_id(receipt_no, item["page"], item["text"])
     return {
         "receipt_no": receipt_no,
         "source_url": f"https://dart.fss.or.kr/dsaf001/main.do?rcpNo={receipt_no}",
