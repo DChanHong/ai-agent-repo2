@@ -33,6 +33,8 @@ class MemoryContextTests(IsolatedAsyncioTestCase):
                 "company": "예시기업",
                 "receipt_no": "20260101000001",
                 "pending": ["기관 참여 건수 미확인"],
+                "last_answer": "이전 답변 본문",
+                "evidence": [{"page": 1, "quote": "원문 확인 시각이 없는 인용"}],
             }
             request_no, _ = store.begin("user-a")
             store.finish("user-a", request_no, previous)
@@ -52,10 +54,10 @@ class MemoryContextTests(IsolatedAsyncioTestCase):
                         self.assertEqual(inputs, question)
                     else:
                         history, current = inputs
-                        self.assertEqual(history["role"], "assistant")
+                        self.assertEqual(history["role"], "developer")
                         self.assertEqual(
                             json.loads(history["content"]),
-                            {"previous_analysis": expected},
+                            {"previous_analysis": {key: expected[key] for key in ("company", "receipt_no", "pending")}},
                         )
                         self.assertEqual(current, {"role": "user", "content": question})
 
@@ -119,6 +121,35 @@ class MemoryContextTests(IsolatedAsyncioTestCase):
             self.assertEqual(saved, second_log["state_after"])
             self.assertEqual(saved["evidence"][0]["page"], 7)
             self.assertEqual(saved["evidence"][0]["quote"], quote)
+
+            async def reuse_evidence(inputs, record):
+                history, _ = inputs
+                restored = json.loads(history["content"])["previous_analysis"]
+                self.assertEqual(restored["evidence"], saved["evidence"])
+                return AnalysisAnswer(answer=quote, analysis=AnalysisUpdate(
+                    company=COMPANY, receipt_no=RECEIPT, as_of=None,
+                    evidence=[Citation(page=7, quote=quote)], pending=[],
+                ))
+
+            third = await run_question(price_question, "a", "follow-up", invoke=reuse_evidence, **args)
+            third_log = json.loads(third.read_text(encoding="utf-8"))
+            self.assertEqual(third_log["tool_requests"], 0)
+            self.assertEqual(third_log["memory_write"], "saved")
+            self.assertNotIn("memory_issue", third_log)
+            self.assertEqual(third_log["state_after"], saved)
+
+            for citations in ([], [Citation(page=7, quote="기관 참여 건수 100건")],
+                              [Citation(page=7, quote=quote), Citation(page=7, quote="기관 참여 건수 100건")]):
+                with self.subTest(citations=citations):
+                    answer = AnalysisAnswer(answer="원문 확인 없이 답함", analysis=AnalysisUpdate(
+                        company=COMPANY, receipt_no=RECEIPT, as_of=None, evidence=citations, pending=[],
+                    ))
+                    path = await run_question("기관 참여 건수는?", "a", "follow-up",
+                                              invoke=AsyncMock(return_value=answer), **args)
+                    report = json.loads(path.read_text(encoding="utf-8"))
+                    self.assertEqual(report["memory_write"], "unchanged")
+                    self.assertEqual(report["state_after"], saved)
+                    self.assertIn("memory_issue", report)
 
     async def test_unconfirmed_target_preserves_previous_analysis(self):
         previous = {"company": COMPANY, "receipt_no": RECEIPT, "pending": ["기관 반응 미확인"]}

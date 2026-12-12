@@ -65,7 +65,7 @@ class RequestBudgetTests(IsolatedAsyncioTestCase):
                                 side_effect=AssertionError("예상 밖의 실제 인덱스 접근")))
         self.enterContext(patch("runtime.retry.time.sleep"))
 
-    async def run_turns(self, turns, answer=None):
+    async def run_turns(self, turns, answer=None, **run_options):
         answer = answer or AnalysisAnswer(answer="최종 응답", analysis=None)
         model = ScriptedModel([*turns, [final_message(answer)]])
 
@@ -77,10 +77,19 @@ class RequestBudgetTests(IsolatedAsyncioTestCase):
             return result.final_output_as(AnalysisAnswer, raise_if_incorrect_type=True)
 
         path = await run_question("오프라인 검증", "budget-user", "manual", invoke=invoke,
-                                  db_path=self.root / "memory.sqlite3", log_dir=self.root / "logs")
+                                  db_path=self.root / "memory.sqlite3", log_dir=self.root / "logs", **run_options)
         report = json.loads(path.read_text(encoding="utf-8"))
         self.assertEqual(report["actual_api_calls"], {})
         return report, model
+
+    async def test_default_budget_allows_nine_attempts_and_blocks_after_ten(self):
+        report, _ = await self.run_turns([[filing_call(i) for i in range(9)]])
+        self.assertEqual((report["tool_limit"], report["tool_calls"]), (10, 9))
+        self.assertEqual(report["stop_reason"], "final_answer")
+
+        report, _ = await self.run_turns([[filing_call(i) for i in range(11)]])
+        self.assertEqual((report["tool_limit"], report["tool_calls"]), (10, 10))
+        self.assertEqual(report["stop_reason"], "request_tool_limit")
 
     async def test_schedule_retry_and_filing_share_budget_and_return_partial_answer(self):
         schedule = SubscriptionSchedule(start="2026-01-01", end="2026-01-03", issues=[], candidates=[
@@ -95,7 +104,8 @@ class RequestBudgetTests(IsolatedAsyncioTestCase):
                                                          as_of=None, evidence=[], pending=["추가 조회 보류"]))
         report, model = await self.run_turns([
             [lookup], [filing_call(i) for i in range(4)], [filing_call(4)],
-        ], partial)
+        ], partial, tool_limit=6)
+        self.assertEqual(report["tool_limit"], 6)
         self.assertEqual((self.schedule.call_count, self.filing.call_count), (2, 4))
         self.assertEqual(report["stop_reason"], "request_tool_limit")
         self.assertEqual((report["tool_calls"], report["automatic_retries"]), (6, 1))
@@ -115,7 +125,7 @@ class RequestBudgetTests(IsolatedAsyncioTestCase):
 
     async def test_retry_cannot_be_the_seventh_execution(self):
         self.filing.side_effect = [self.filing.return_value] * 5 + [TransientLookupError("모의 503")]
-        report, model = await self.run_turns([[filing_call(i) for i in range(5)], [filing_call(5)]])
+        report, model = await self.run_turns([[filing_call(i) for i in range(5)], [filing_call(5)]], tool_limit=6)
         self.assertEqual(self.filing.call_count, 6)
         self.assertEqual(report["tool_calls"], 6)
         self.assertEqual(report["stop_reason"], "request_tool_limit")
@@ -125,20 +135,20 @@ class RequestBudgetTests(IsolatedAsyncioTestCase):
         self.assertEqual(model.available_tools[-1], [])
 
     async def test_parallel_burst_then_fresh_request_can_finish_after_exactly_six(self):
-        report, model = await self.run_turns([[filing_call(i) for i in range(9)]])
+        report, model = await self.run_turns([[filing_call(i) for i in range(9)]], tool_limit=6)
         self.assertEqual((self.filing.call_count, report["tool_calls"]), (6, 6))
         self.assertEqual(report["stop_reason"], "request_tool_limit")
         self.assertEqual(model.available_tools[-1], [])
         self.assertEqual(sum(e["event"] == "lookup_blocked" for e in report["events"]), 3)
 
         self.filing.reset_mock()
-        report, _ = await self.run_turns([[filing_call(i) for i in range(6)]])
+        report, _ = await self.run_turns([[filing_call(i) for i in range(6)]], tool_limit=6)
         self.assertEqual((self.filing.call_count, report["tool_calls"]), (6, 6))
         self.assertEqual(report["stop_reason"], "final_answer")
 
     async def test_invalid_arguments_are_not_counted_as_executed(self):
         invalid = tool_call("search_filing", "invalid", receipt_no=RECEIPT)
-        report, model = await self.run_turns([[invalid], [filing_call(i) for i in range(6)]])
+        report, model = await self.run_turns([[invalid], [filing_call(i) for i in range(6)]], tool_limit=6)
         self.assertEqual(self.filing.call_count, 6)
         self.assertEqual((report["tool_requests"], report["tool_calls"]), (7, 6))
         self.assertEqual(report["stop_reason"], "final_answer")

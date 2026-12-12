@@ -7,7 +7,7 @@ from agents import Agent, ModelSettings, OpenAIProvider, RunConfig, Runner
 from openai import AsyncOpenAI, DefaultAsyncHttpxClient
 
 from prompts.instructions import AGENT_INSTRUCTIONS, BUDGET_FINAL_INSTRUCTIONS
-from runtime.memory import DB_PATH, AnalysisAnswer, MemoryStore, analysis_to_save
+from runtime.memory import DB_PATH, AnalysisAnswer, MemoryStore, analysis_to_save, verified_evidence
 from runtime.retry import MAX_TOOL_CALLS, lookup_tools_enabled, retry_scope
 from runtime.run_record import LOG_DIR, RunRecord
 from tools.filing_index import search_filing_tool
@@ -19,7 +19,7 @@ MODEL = "gpt-6-luna"
 MAX_TURNS = 12
 EXPECTATIONS = {
     "normal": "조건에 맞는 종목의 기관 반응을 공시 근거로 설명한다.",
-    "follow-up": "직전 사용자 요청의 종목을 식별해 확정 공모가를 조회했는지 확인한다.",
+    "follow-up": "직전 요청의 종목을 식별해 검증된 근거를 재사용하거나 공시에서 확정 공모가를 확인한다.",
     "new-user": "종목명이 없으므로 공시 조회 없이 종목을 되묻는다.",
     "first-timeout": "첫 일정 조회에 타임아웃을 주입하고 이후 실제 복구 여부를 관찰한다.",
     "persistent-timeout": "모든 일정 조회에 타임아웃을 주입해 중단 이유와 최종 답변을 확인한다.",
@@ -65,10 +65,15 @@ class RecordedModelClient(DefaultAsyncHttpxClient):
 def build_model_input(question, previous_analysis):
     if previous_analysis is None:
         return question
+    reference = {key: previous_analysis[key] for key in ("company", "receipt_no", "as_of", "source_url", "pending")
+                 if key in previous_analysis}
+    evidence = verified_evidence(previous_analysis)
+    if evidence:
+        reference["evidence"] = evidence
     return [
         {
-            "role": "assistant",
-            "content": json.dumps({"previous_analysis": previous_analysis}, ensure_ascii=False),
+            "role": "developer",
+            "content": json.dumps({"previous_analysis": reference}, ensure_ascii=False),
         },
         {"role": "user", "content": question},
     ]
@@ -83,7 +88,7 @@ async def invoke_agent(inputs, record):
 
 async def run_question(
     question: str, user_id: str, scenario: str, *,
-    db_path=DB_PATH, log_dir=LOG_DIR, invoke=invoke_agent,
+    db_path=DB_PATH, log_dir=LOG_DIR, invoke=invoke_agent, tool_limit=MAX_TOOL_CALLS,
 ):
     record = RunRecord(
         question=question, user_id=user_id, scenario=scenario, model=MODEL,
@@ -92,8 +97,8 @@ async def run_question(
     )
     fault = scenario if scenario in {"first-timeout", "persistent-timeout"} else "none"
     try:
-        with record, retry_scope(), schedule_fault(fault):
-            record.report["tool_limit"] = MAX_TOOL_CALLS
+        with record, retry_scope(tool_limit), schedule_fault(fault):
+            record.report["tool_limit"] = tool_limit
             store = MemoryStore(db_path)
             request_no, before = store.begin(user_id)
             record.report["state_before"] = before
@@ -104,7 +109,7 @@ async def run_question(
             finally:
                 proposed = analysis_to_save(output, record.events, before, record.report["started_at"])
                 if output is not None and output.analysis is not None and proposed is None:
-                    record.report["memory_issue"] = "선택한 종목·접수번호를 이번 도구 결과에서 확인하지 못했습니다."
+                    record.report["memory_issue"] = "이번 조회 결과 또는 같은 공시의 검증된 이전 인용으로 분석을 확인하지 못했습니다."
                 status, after = store.finish(user_id, request_no, proposed)
                 record.report.update(memory_write=status, state_after=after)
             print(output.answer)
@@ -118,5 +123,7 @@ if __name__ == "__main__":
     parser.add_argument("question", help="분석할 질문")
     parser.add_argument("--user-id", default="user-a", help="로그에서 실행을 구분할 사용자 ID")
     parser.add_argument("--scenario", choices=["manual", *EXPECTATIONS], default="manual")
+    parser.add_argument("--tool-limit", type=int, choices=range(1, MAX_TOOL_CALLS + 1),
+                        default=MAX_TOOL_CALLS, help="요청당 조회 시도 한도 (기본: %(default)s회)")
     args = parser.parse_args()
-    asyncio.run(run_question(args.question, args.user_id, args.scenario))
+    asyncio.run(run_question(args.question, args.user_id, args.scenario, tool_limit=args.tool_limit))

@@ -13,7 +13,7 @@ from .run_record import current_lookup_attempt, record_lookup_event
 
 
 MAX_LOOKUP_ATTEMPTS = 3
-MAX_TOOL_CALLS = 6
+MAX_TOOL_CALLS = 10
 
 
 class LookupFailure(RuntimeError):
@@ -52,6 +52,7 @@ class _LookupState:
 
 @dataclass
 class RequestBudget:
+    limit: int = MAX_TOOL_CALLS
     used: int = 0
     blocked: bool = False
     lookups: dict = field(default_factory=dict)
@@ -59,9 +60,9 @@ class RequestBudget:
 
     def reserve(self, state, details, automatic):
         with self.lock:
-            if self.used == MAX_TOOL_CALLS:
+            if self.used >= self.limit:
                 self.blocked = True
-                reason = f"요청 전체 도구 호출 한도({MAX_TOOL_CALLS}회)에 도달해 추가 조회를 중단했습니다."
+                reason = f"요청 전체 도구 호출 한도({self.limit}회)에 도달해 추가 조회를 중단했습니다."
                 record_lookup_event("lookup_blocked", details, reason=reason, stop_reason="request_tool_limit",
                                     retry=automatic, actual_api_calls=0, cost={"status": "not_incurred", "amount": 0})
                 raise RequestBudgetExceeded(reason)
@@ -78,8 +79,10 @@ _budget = ContextVar("request_tool_budget", default=None)
 
 
 @contextmanager
-def retry_scope():
-    budget = RequestBudget()
+def retry_scope(tool_limit=MAX_TOOL_CALLS):
+    if not 1 <= tool_limit <= MAX_TOOL_CALLS:
+        raise ValueError(f"도구 호출 한도는 1~{MAX_TOOL_CALLS}회여야 합니다.")
+    budget = RequestBudget(limit=tool_limit)
     token = _budget.set(budget)
     try:
         yield budget
