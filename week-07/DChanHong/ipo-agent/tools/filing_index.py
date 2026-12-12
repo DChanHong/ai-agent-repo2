@@ -21,6 +21,10 @@ from runtime.run_record import record_api_call, record_local_operation
 DB_DIR = CACHE_ROOT / "chroma"
 COLLECTION_NAME = "ipo_filings_openai_small"
 EMBEDDING_MODEL = "text-embedding-3-small"
+PARTICIPATION_HEADING = r"수요\s*예측\s*참여\s*내역"
+COMMITMENT_HEADING = r"의무\s*보유\s*확약\s*(?:기간별\s*)?(?:수요\s*예측\s*참여\s*)?(?:내역|현황)"
+SECTION_NUMBER = r"\((?:[가-힣]|[0-9]{1,2})\)\s*"
+MAX_TABLE_CHARS = 6_000
 
 
 class EmbeddingHttpClient(DefaultHttpxClient):
@@ -85,6 +89,68 @@ def indexed_receipts(companies: list[str]) -> dict[str, set[str]]:
     return receipts
 
 
+def _requested_tables(question):
+    if re.search(r"기관\s*(?:투자자\s*)?반응|수요\s*예측\s*결과", question):
+        return (PARTICIPATION_HEADING, COMMITMENT_HEADING)
+    headings = []
+    if re.search(r"경쟁[률율]|수요\s*예측\s*참여|기관\s*참여\s*(?:건수|수량)", question):
+        headings.append(PARTICIPATION_HEADING)
+    if re.search(r"의무\s*보유\s*확약|미확약|확약\s*(?:기간|비율|건수|수량)", question):
+        headings.append(COMMITMENT_HEADING)
+    return headings
+
+
+def _ordered_chunks(records):
+    def position(chunk):
+        chunk_id, metadata, _ = chunk
+        ordinal = chunk_id.rsplit("-", 1)[-1]
+        return metadata["page"], int(ordinal) if ordinal.isascii() and ordinal.isdigit() else 0
+
+    return sorted(zip(records["ids"], records["metadatas"], records["documents"], strict=True), key=position)
+
+
+def _table_evidence(collection, receipt_no, headings):
+    matches = collection.get(
+        where={"receipt_no": receipt_no},
+        where_document={"$regex": "|".join(headings)},
+        include=["documents", "metadatas"],
+    )
+    anchors = {}
+    for chunk_id, metadata, text in _ordered_chunks(matches):
+        for heading in headings:
+            if re.fullmatch(rf"(?:{SECTION_NUMBER})?{heading}", " ".join(text.split())):
+                anchors.setdefault(heading, (chunk_id, metadata["page"]))
+    if not anchors:
+        return []
+
+    pages = sorted({page + offset for _, page in anchors.values() for offset in (0, 1)})
+    chunks = _ordered_chunks(collection.get(
+        where={"$and": [{"receipt_no": receipt_no}, {"page": {"$in": pages}}]},
+        include=["documents", "metadatas"],
+    ))
+    evidence = []
+    for anchor_id, first_page in anchors.values():
+        start = next((index for index, chunk in enumerate(chunks) if chunk[0] == anchor_id), None)
+        if start is None:
+            continue
+        by_page = {}
+        size = 0
+        for chunk_id, metadata, text in chunks[start:]:
+            page = metadata["page"]
+            text = text.strip()
+            if page > first_page + 1 or (chunk_id != anchor_id and re.match(SECTION_NUMBER, text)):
+                break
+            if not text or text.startswith("전자공시시스템"):
+                continue
+            size += len(text) + 1
+            if size > MAX_TABLE_CHARS:
+                break
+            by_page.setdefault(page, []).append(text)
+        company = chunks[start][1]["company"]
+        evidence.extend({"company": company, "page": page, "text": "\n".join(rows)} for page, rows in by_page.items())
+    return evidence
+
+
 def search_filing(receipt_no: str, question: str) -> dict:
     if not re.fullmatch(r"[0-9]{14}", receipt_no):
         raise ValueError("접수번호는 14자리 숫자로 입력하세요.")
@@ -109,6 +175,15 @@ def search_filing(receipt_no: str, question: str) -> dict:
         for text, metadata in zip(matches["documents"][0], matches["metadatas"][0], strict=True)
         if text and text.strip()
     ]
+    headings = _requested_tables(question)
+    if headings:
+        with record_local_operation("chroma.table_context"):
+            tables = _table_evidence(collection, receipt_no, headings)
+        included = [(table["page"], " ".join(table["text"].split())) for table in tables]
+        evidence = tables + [
+            item for item in evidence
+            if not any(item["page"] == page and " ".join(item["text"].split()) in text for page, text in included)
+        ]
     return {
         "receipt_no": receipt_no,
         "source_url": f"https://dart.fss.or.kr/dsaf001/main.do?rcpNo={receipt_no}",
