@@ -114,6 +114,9 @@ class RunTraceExporter:
                 elif kind in ("lookup_attempt", "lookup_blocked", "local_operation"):
                     name = event["name"] if kind == "local_operation" else kind
                     parent = attempt_spans.get((call_id, attempt), tool_spans.get(call_id, root))
+                    if kind == "lookup_blocked" and event.get("stop_reason") == "tool_target":
+                        attributes.update(_metadata(field=event["field"], reason=event["reason"],
+                                                    actual_api_calls=event["actual_api_calls"]))
                     if kind == "local_operation":
                         span_type = "retriever"
                 elif kind == "api_call":

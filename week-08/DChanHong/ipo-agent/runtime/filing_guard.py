@@ -6,6 +6,7 @@ from runtime.filing_analysis import FilingAnalysis
 from runtime.filing_response import FilingResponse, build_filing_response
 from runtime.filing_validation import FilingValidation, validate_filing
 from runtime.memory import AnalysisAnswer
+from runtime.tool_policy import TargetRule
 
 
 def selected_target(events, previous):
@@ -27,7 +28,26 @@ def selected_target(events, previous):
     if len(candidates) != 1:
         return None
     row = next(iter(candidates.values()))
-    return row if row.get("receipt_no") else None
+    receipt = row.get("receipt_no")
+    if not (isinstance(receipt, str) and len(receipt) == 14 and receipt.isascii() and receipt.isdigit()):
+        return None
+    return row if isinstance(row.get("company"), str) and row["company"].strip() else None
+
+
+def filing_rules(record, previous, reference) -> dict[str, TargetRule]:
+    """이번 턴에서 동시에 요청한 일정은 아직 모델이 확인한 조회 근거가 아니다."""
+    def confirmed_receipt():
+        if record.model_calls and any(tool["name"] == "find_subscription_candidates"
+                                      for tool in record.model_calls[-1].get("requested_tools", [])):
+            return None
+        target = selected_target(record.events, previous)
+        if target is None:
+            return None
+        if reference and any(reference.get(key) != target[key] for key in ("company", "receipt_no")):
+            return None
+        return target["receipt_no"]
+
+    return {"search_filing": TargetRule("receipt_no", confirmed_receipt)}
 
 
 def _lookups(events):
@@ -50,5 +70,10 @@ def check_response(output: AnalysisAnswer, events, previous, reference) -> Filin
     )
     checked = validate_filing(analysis, target=target, reference=reference,
                               lookups=_lookups(events), previous=previous)
+    # 잘못된 대상 조회 후에도 원래 공시에서 확인한 항목으로 복구할 수 있다.
+    # 복구하지 못했다면 일반적인 근거 부족 안내로 실제 차단 사유를 가리지 않는다.
+    if (not checked.excerpts and any(e["event"] == "lookup_blocked" and e.get("stop_reason") == "tool_target"
+                                     and e.get("reason") == "target_mismatch" for e in events)):
+        return build_filing_response(FilingValidation(None, {"receipt_no": "target_mismatch"}))
     closes_on = target.get("closes_on")
     return build_filing_response(checked, closes_on=date.fromisoformat(closes_on) if closes_on else None)

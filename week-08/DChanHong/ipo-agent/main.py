@@ -8,11 +8,12 @@ from agents import Agent, ModelSettings, OpenAIProvider, RunConfig, Runner
 from openai import AsyncOpenAI, DefaultAsyncHttpxClient
 
 from prompts.instructions import AGENT_INSTRUCTIONS, BUDGET_FINAL_INSTRUCTIONS
-from runtime.filing_guard import check_response
+from runtime.filing_guard import check_response, filing_rules
 from runtime.filing_memory import memory_for_response, restore_verified
 from runtime.memory import DB_PATH, AnalysisAnswer, MemoryStore, analysis_to_save, verified_evidence
 from runtime.retry import MAX_TOOL_CALLS, lookup_tools_enabled, retry_scope
 from runtime.run_record import RUN_STAGES, RunRecord, run_output_dir
+from runtime.tool_policy import target_scope
 from tools.filing_index import search_filing_tool
 from tools.kis import schedule_fault
 from tools.subscription_schedule import find_subscription_candidates
@@ -144,7 +145,8 @@ async def run_question(
             proposed = None
             try:
                 inputs = build_model_input(question, previous, cache_memory=stage == "prompt-caching")
-                output = await invoke(inputs, record)
+                with target_scope(filing_rules(record, previous, filing_reference) if defended else {}):
+                    output = await invoke(inputs, record)
                 if defended:
                     started = perf_counter()
                     response = check_response(output, record.events, previous, filing_reference)

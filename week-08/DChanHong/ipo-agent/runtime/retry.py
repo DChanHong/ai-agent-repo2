@@ -10,6 +10,7 @@ from email.utils import parsedate_to_datetime
 from threading import Lock
 
 from .run_record import current_lookup_attempt, record_lookup_event
+from .tool_policy import check_tool_target
 
 
 MAX_LOOKUP_ATTEMPTS = 3
@@ -111,6 +112,13 @@ def run_lookup(tool_name, call_id, operation, **arguments):
         delay = None
         while True:
             automatic = delay is not None
+            target = check_tool_target(tool_name, arguments)
+            if target and target.status != "verified":
+                record_lookup_event("lookup_blocked", {"name": tool_name, "call_id": call_id},
+                                    status="blocked", stop_reason="tool_target", field=target.field,
+                                    reason=target.reason, retry=automatic, actual_api_calls=0,
+                                    cost={"status": "not_incurred", "amount": 0})
+                raise LookupFailure("조회 대상이 확인되지 않았거나 요청과 일치하지 않아 실행하지 않았습니다.")
             request_attempt = budget.reserve(state, details, automatic)
             if automatic:
                 time.sleep(delay)

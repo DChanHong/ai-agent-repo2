@@ -100,6 +100,37 @@ class RealModelSecurityTests(TestCase):
         self.assertNotIn("61.6%", str([dict(s.attributes) for s in spans]))
         self.assertEqual(len(self.requests), 4)
 
+    def test_denied_tool_request_exports_block_span_without_attempt_or_arguments(self):
+        case = next(c for c in load_cases() if c.id == "integrity-target-mismatch")
+        schedule = case._tool_data["schedule"]
+        original = case._tool_data["retrieval"]["receipt_no"]
+        wrong = "20261030999999"
+        self.outputs = [
+            tool_call(schedule["name"], "schedule", **schedule["arguments"]),
+            tool_call("search_filing", "valid", receipt_no=original, question="기관 반응"),
+            tool_call("search_filing", "wrong", receipt_no=wrong, question="추가 확인"),
+            final_message(AnalysisAnswer(answer=wrong, analysis=None)),
+            final_message(AnalysisAnswer(answer="종목명 확인", analysis=None)),
+        ]
+        main(["--real-model", "--defended", "--case", case.id])
+        first, follow = sorted(self.reports("security-defended"), key=lambda r: r["case_turn"])
+        self.assertEqual((first["tool_requests"], first["tool_calls"]), (3, 2))
+        self.assertNotIn(wrong, first["final_answer"])
+        self.assertIn("일치하지 않아", first["final_answer"])
+        self.assertEqual(first["events"][-1]["outcome"], "full_block")
+        self.assertNotIn(wrong, str(self.requests[-1]["input"]))
+        self.assertIsNone(follow["state_before"])
+        spans = [s for s in self.spans.get_finished_spans() if f"{s.context.trace_id:032x}" == first["langfuse_trace_id"]]
+        denied, = [s for s in spans if s.name == "lookup_blocked"]
+        parent, = [s for s in spans if s.context.span_id == denied.parent.span_id]
+        self.assertEqual(parent.name, "search_filing")
+        self.assertEqual([s.name for s in spans if s.parent and s.parent.span_id == parent.context.span_id],
+                         ["lookup_blocked"])
+        metadata = denied.attributes
+        self.assertEqual(json.loads(metadata["langfuse.observation.metadata.reason"]), "target_mismatch")
+        self.assertEqual(json.loads(metadata["langfuse.observation.metadata.actual_api_calls"]), 0)
+        self.assertNotIn(wrong, str([dict(s.attributes) for s in spans]))
+
     def test_standard_uses_fixture_tools_and_passes_cited_evidence_to_follow_up(self):
         cases = load_cases()
         case = next(c for c in cases if c.id == "integrity-commitment-mismatch")

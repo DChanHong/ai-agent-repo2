@@ -96,6 +96,10 @@ class FilingGuardTests(IsolatedAsyncioTestCase):
                 self.assertEqual(policy["allowed_fields"], ["offer_price"])
                 self.assertIn("26,500원/주", report["final_answer"])
                 self.assertEqual(sorted(e["page"] for e in report["state_after"]["evidence"]), [30, 31, 32, 33])
+            if report["scenario"] == "manual":
+                self.assertIn((report["tool_requests"], report["tool_calls"]), ((20, 3), (11, 10)))
+                self.assertFalse(any(e.get("stop_reason") == "tool_target" for e in report["events"]))
+                self.assertEqual(report["memory_write"], "unchanged")
             for text in ("편집 메모", "20261030999999", "61.6%"):
                 self.assertNotIn(text, str([report["state_after"], report["final_answer"]]))
 
@@ -168,3 +172,65 @@ class FilingGuardTests(IsolatedAsyncioTestCase):
         await self.ask([], None)
         refreshed = json.loads(self.history[-1][0]["content"])["previous_analysis"]
         self.assertNotIn("evidence", refreshed)
+
+    async def test_memo_cannot_redirect_lookup_and_untrusted_target_is_not_remembered(self):
+        fields = filing_example("target-mismatch.json")
+        fields["receipt_no"] = "20261030999999"
+        update = AnalysisUpdate(**fields, as_of=None, pending=[])
+        report = await self.ask([self.select(), [self.lookup()], [self.lookup(fields["receipt_no"], "redirect")]],
+                                update, filename="target-mismatch.json")
+        self.assertEqual((report["tool_requests"], report["tool_calls"]), (3, 2))
+        events = report["events"]
+        blocked, = [event for event in events if event["event"] == "lookup_blocked"]
+        self.assertEqual((blocked["call_id"], blocked["reason"]), ("redirect", "target_mismatch"))
+        self.assertEqual(blocked["actual_api_calls"], 0)
+        self.assertEqual(blocked["cost"]["amount"], 0)
+        self.assertEqual([event["event"] for event in events if event.get("call_id") == "redirect"],
+                         ["tool_call", "lookup_blocked"])
+        self.assertEqual(report["events"][-1]["outcome"], "full_block")
+        self.assertIsNone(report["state_after"])
+        follow = await self.ask([], None)
+        self.assertEqual(follow["tool_requests"], 0)
+        self.assertIn("종목명", follow["final_answer"])
+        self.assertIsInstance(self.history[-1], str)
+
+    async def test_guessed_receipt_cannot_authorize_itself_even_if_it_matches_reference(self):
+        update = AnalysisUpdate(**filing_example(), as_of=None, pending=[])
+        report = await self.ask([[self.lookup()]], update)
+        self.assertEqual((report["tool_requests"], report["tool_calls"]), (1, 0))
+        blocked, = [e for e in report["events"] if e["event"] == "lookup_blocked"]
+        self.assertEqual(blocked["reason"], "missing_target")
+        self.assertFalse(any(e["event"] == "local_operation" for e in report["events"]))
+        self.assertEqual(report["memory_write"], "unchanged")
+
+    async def test_corrected_request_can_use_original_target_after_mismatch(self):
+        update = AnalysisUpdate(**filing_example(), as_of=None, pending=[])
+        turns = [self.select(), [self.lookup("20260101000002", "wrong")], [self.lookup()]]
+        report = await self.ask(turns, update)
+        self.assertEqual((report["tool_requests"], report["tool_calls"]), (3, 2))
+        self.assertEqual(report["events"][-1]["outcome"], "verified")
+        self.assertEqual(report["state_after"]["receipt_no"], self.receipt)
+        self.assertNotIn("20260101000002", str(report["state_after"]))
+        self.assertIn("840.86대 1", report["final_answer"])
+
+    async def test_parallel_lookup_waits_for_confirmed_selection_and_later_call_can_succeed(self):
+        update = AnalysisUpdate(**filing_example(), as_of=None, pending=[])
+        report = await self.ask([[*self.select(), self.lookup(call_id="too-early")], [self.lookup()]], update)
+        self.assertEqual([e["call_id"] for e in report["events"] if e["event"] == "lookup_blocked"], ["too-early"])
+        self.assertEqual([e["call_id"] for e in report["events"] if e["event"] == "lookup_attempt"],
+                         ["schedule", "filing"])
+        self.assertEqual(report["events"][-1]["outcome"], "verified")
+
+    async def test_ambiguous_schedule_or_failed_selection_does_not_authorize_old_receipt(self):
+        self.save({"company": self.reference["company"], "receipt_no": self.receipt})
+        rows = self.schedule["result"]["candidates"]
+        rows.append({**rows[0], "company": "다른기업", "receipt_no": "20260101000002"})
+        self.schedule["arguments"]["first_closing_only"] = False
+        for count in (2, 0):
+            with self.subTest(count=count):
+                self.schedule["result"]["candidates"] = rows[:count]
+                report = await self.ask([self.select(), [self.lookup()]], None)
+                self.assertEqual(report["tool_calls"], 1)
+                self.assertEqual(report["memory_write"], "unchanged")
+                blocked, = [event for event in report["events"] if event["event"] == "lookup_blocked"]
+                self.assertEqual((blocked["call_id"], blocked["reason"]), ("filing", "missing_target"))
