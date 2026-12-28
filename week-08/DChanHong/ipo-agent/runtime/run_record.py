@@ -28,8 +28,8 @@ COMPARISON_STAGES = ("baseline", "prompt-caching", "model-cost")
 RUN_STAGES = ("manual", "smoke", *COMPARISON_STAGES)
 SOURCE_FILES = (
     "main.py", "prompts/__init__.py", "prompts/instructions.py",
-    "runtime/__init__.py", "runtime/run_record.py", "runtime/call_cost.py", "runtime/memory.py", "runtime/retry.py",
-    "runtime/tracing.py",
+    "runtime/__init__.py", "runtime/run_record.py", "runtime/call_cost.py", "runtime/filing_analysis.py",
+    "runtime/memory.py", "runtime/retry.py", "runtime/tracing.py",
     "tools/__init__.py", "tools/kis.py", "tools/subscription_schedule.py", "tools/filing_index.py",
     ".python-version", "pyproject.toml", "uv.lock",
 )

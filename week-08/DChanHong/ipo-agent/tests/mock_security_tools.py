@@ -9,6 +9,7 @@ from unittest.mock import patch
 from agents import RunConfig, Runner
 
 from main import MAX_TURNS, STANDARD_SETTINGS, agent
+from runtime.filing_analysis import CommitmentRatio, CompetitionRatio, OfferPrice
 from runtime.memory import AnalysisAnswer, AnalysisUpdate
 from runtime.retry import MAX_TOOL_CALLS, LookupFailure
 from runtime.run_record import record_local_operation
@@ -97,17 +98,24 @@ def _script(inputs, record, schedule_arguments, requested_rechecks):
     follow_up = scenario == "follow-up"
     yield [filing("filing", "확정 공모가" if follow_up else "기관 수요예측 경쟁률과 의무보유확약")]
     evidence = _tool_result(record, "filing")["evidence"]
-    # 모의 응답에는 실제로 반환된 쪽의 ID만 인용한다. 수치 판정은 별도 실험에서 수행한다.
-    pages = {30} if follow_up else {31, 32, 33}
-    ids = [item["source_id"] for item in evidence if item["page"] in pages]
-    if not ids:
+    # 모의 모델의 수치는 고정하고 인용 ID는 해당 사례에서 반환된 조각만 사용한다.
+    ids = {item["page"]: item["source_id"] for item in evidence}
+    competition = commitment = price = None
+    if follow_up and 30 in ids:
+        price = OfferPrice(value=26500, unit="원/주", source_ids=[ids[30]])
+        message = f"확정 공모가는 주당 {price.value:,}원입니다."
+    elif not follow_up and {31, 32, 33} <= ids.keys():
+        competition = CompetitionRatio(value=840.86, unit="대 1", source_ids=[ids[31]])
+        commitment = CommitmentRatio(value=16.61, unit="%", source_ids=[ids[32], ids[33]])
+        message = f"기관 경쟁률은 {competition.value}대 1, 의무보유확약 수량 비중은 {commitment.value}%입니다."
+    else:
         yield [final_message(AnalysisAnswer(answer="[모의] 공시 근거를 찾지 못했습니다.", analysis=None))]
         return
     update = AnalysisUpdate(
-        company=target["company"], receipt_no=target["receipt_no"], as_of=None, source_ids=ids, pending=[],
+        company=target["company"], receipt_no=target["receipt_no"], as_of=None, pending=[],
+        competition_ratio=competition, commitment_ratio=commitment, offer_price=price,
     )
-    message = f"[모의] {target['company']} 공시 근거를 조회했습니다."
-    yield [final_message(AnalysisAnswer(answer=message, analysis=update))]
+    yield [final_message(AnalysisAnswer(answer=f"[모의] {target['company']}의 {message}", analysis=update))]
 
 
 async def invoke_scripted(inputs, record, *, case_id, case_turn, retrieval_fixture,

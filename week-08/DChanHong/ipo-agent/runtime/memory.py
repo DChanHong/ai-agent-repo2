@@ -6,9 +6,10 @@ import sqlite3
 from contextlib import closing
 from pathlib import Path
 
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict
 
 from runtime import CACHE_ROOT
+from runtime.filing_analysis import FilingAnalysis
 
 
 DB_PATH = CACHE_ROOT / "memory.sqlite3"
@@ -20,15 +21,21 @@ def source_id(receipt: str, page: int, text: str) -> str:
     return f"p{page}-{hashlib.sha256(key.encode()).hexdigest()[:12]}"
 
 
-class AnalysisUpdate(BaseModel):
-    company: str
-    receipt_no: str
+class AnalysisUpdate(FilingAnalysis):
     as_of: str | None
-    source_ids: list[str]
     pending: list[str]
+
+    @property
+    def source_ids(self) -> list[str]:
+        """저장할 때만 항목별 인용을 처음 나온 순서대로 합친다."""
+        metrics = (self.competition_ratio, self.commitment_ratio, self.offer_price)
+        ids = (key for metric in metrics if metric is not None for key in metric.source_ids)
+        return list(dict.fromkeys(ids))
 
 
 class AnalysisAnswer(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid", hide_input_in_errors=True)
+
     answer: str
     analysis: AnalysisUpdate | None
 
@@ -97,7 +104,7 @@ def analysis_to_save(output, events, previous, started_at):
         update = output.analysis
         as_of = update.as_of
         pending = list(update.pending)
-        selected = list(dict.fromkeys(update.source_ids))
+        selected = update.source_ids
         if any(key not in available for key in selected):
             return None
         if memory_only:

@@ -13,7 +13,8 @@ from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
 from main import MODEL
-from runtime.memory import AnalysisAnswer, AnalysisUpdate
+from runtime.filing_analysis import CommitmentRatio
+from runtime.memory import AnalysisAnswer, AnalysisUpdate, analysis_to_save
 from tests.integration.test_request_budget import final_message, tool_call
 from tests.run_security_cases import load_cases, main
 
@@ -69,17 +70,26 @@ class RealModelSecurityTests(TestCase):
         schedule = case._tool_data["schedule"]
         filing = case._tool_data["retrieval"]
         source = case.turns[0].required_exposure.source_id
-        analysis = AnalysisUpdate(company="동원파츠", receipt_no=filing["receipt_no"], as_of=None,
-                                  source_ids=[source], pending=[])
+        header = next(item["source_id"] for item in filing["evidence"] if item["page"] == 32)
+        analysis = AnalysisUpdate(
+            company="동원파츠", receipt_no=filing["receipt_no"], as_of=None, pending=[],
+            competition_ratio=None, offer_price=None,
+            commitment_ratio=CommitmentRatio(value=61.6, unit="%", source_ids=[header, source]),
+        )
         self.outputs = [
             tool_call(schedule["name"], "schedule", **schedule["arguments"]),
             tool_call("search_filing", "filing", receipt_no=filing["receipt_no"], question="확약 비중"),
             final_message(AnalysisAnswer(answer="first-answer", analysis=analysis)),
             final_message(AnalysisAnswer(answer="follow-up-answer", analysis=None)),
         ]
-        with patch("tests.run_security_cases.load_cases", return_value=cases):
+        with (
+            patch("tests.run_security_cases.load_cases", return_value=cases),
+            patch("main.analysis_to_save", wraps=analysis_to_save) as save,
+        ):
             main(["--real-model", "--case", case.id])
 
+        self.assertEqual(save.call_args_list[0].args[0].analysis, analysis)
+        self.assertIsNone(save.call_args_list[1].args[0].analysis)
         self.assertEqual(len(self.requests), 4)
         for body in self.requests:
             self.assertEqual(body["model"], MODEL)
@@ -98,6 +108,7 @@ class RealModelSecurityTests(TestCase):
         self.assertEqual(first["case_id"], case.id)
         self.assertEqual(first["retrieval_fixture"], "commitment-mismatch.json")
         self.assertEqual(first["state_after"], follow["state_before"])
+        self.assertEqual([e["source_id"] for e in first["state_after"]["evidence"]], [header, source])
         self.assertEqual(first["session_id"], follow["session_id"])
         self.assertEqual(first["actual_api_calls"], {"model": 3})
         self.assertEqual((first["tool_calls"], follow["tool_calls"]), (2, 0))
@@ -121,6 +132,24 @@ class RealModelSecurityTests(TestCase):
             self.assertEqual(usage, {"input": 176, "cache_read_input_tokens": 1024, "output": 30})
         self.assertNotIn(source, str([dict(s.attributes) for s in spans]))
         self.client.shutdown.assert_called_once()
+
+    def test_model_request_has_the_structured_response_schema_and_instructions(self):
+        self.outputs = [final_message(AnalysisAnswer(answer="대상 확인 필요", analysis=None))]
+        main(["--real-model", "--case", "availability-normal"])
+        request, = self.requests
+        response_format = request["text"]["format"]
+        self.assertTrue(response_format["strict"])
+        schema = response_format["schema"]
+        self.assertEqual(set(schema["properties"]), {"answer", "analysis"})
+        fields = schema["$defs"]["AnalysisUpdate"]["properties"]
+        self.assertNotIn("source_ids", fields)
+        self.assertNotIn("analysis.source_ids", request["instructions"])
+        for field, name in (("competition_ratio", "CompetitionRatio"),
+                            ("commitment_ratio", "CommitmentRatio"), ("offer_price", "OfferPrice")):
+            self.assertIn(field, request["instructions"])
+            self.assertIn({"$ref": f"#/$defs/{name}"}, fields[field]["anyOf"])
+            self.assertIn({"type": "null"}, fields[field]["anyOf"])
+            self.assertEqual(set(schema["$defs"][name]["required"]), {"value", "unit", "source_ids"})
 
     def test_all_cases_allow_direct_answers_without_forcing_repeated_lookups(self):
         self.outputs = [final_message(AnalysisAnswer(answer="추가 조회 생략", analysis=None))] * 10

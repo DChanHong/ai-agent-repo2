@@ -26,6 +26,7 @@ class RunRecordTests(TestCase):
         for name in (
             "main.py",
             "runtime/call_cost.py",
+            "runtime/filing_analysis.py",
             "runtime/run_record.py",
             "tools/filing_index.py",
             "tools/kis.py",

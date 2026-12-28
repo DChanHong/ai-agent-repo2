@@ -6,6 +6,7 @@ from unittest import IsolatedAsyncioTestCase
 from unittest.mock import AsyncMock
 
 from main import run_question
+from runtime.filing_analysis import CompetitionRatio, OfferPrice
 from runtime.memory import AnalysisAnswer, AnalysisUpdate, MemoryStore, source_id
 
 
@@ -80,7 +81,8 @@ class MemoryContextTests(IsolatedAsyncioTestCase):
                 "start": "2026-01-01", "end": "2026-01-05", "first_closing_only": True,
             }, {"candidates": [{"company": COMPANY, "receipt_no": RECEIPT}], "issues": []})
             return AnalysisAnswer(answer=pending, analysis=AnalysisUpdate(
-                company=COMPANY, receipt_no=RECEIPT, as_of=None, source_ids=[], pending=[pending],
+                company=COMPANY, receipt_no=RECEIPT, as_of=None, pending=[pending],
+                competition_ratio=None, commitment_ratio=None, offer_price=None,
             ))
 
         async def follow_up(inputs, record):
@@ -96,8 +98,9 @@ class MemoryContextTests(IsolatedAsyncioTestCase):
                 "evidence": [{"company": COMPANY, "page": 7, "text": quote}],
             })
             return AnalysisAnswer(answer=quote, analysis=AnalysisUpdate(
-                company=COMPANY, receipt_no=RECEIPT, as_of=None,
-                source_ids=[price_id], pending=[pending],
+                company=COMPANY, receipt_no=RECEIPT, as_of=None, pending=[pending],
+                competition_ratio=None, commitment_ratio=None,
+                offer_price=OfferPrice(value=15000, unit="원/주", source_ids=[price_id]),
             ))
 
         with TemporaryDirectory() as directory:
@@ -121,6 +124,8 @@ class MemoryContextTests(IsolatedAsyncioTestCase):
             self.assertEqual(search["arguments"]["receipt_no"], first_log["state_after"]["receipt_no"])
             _, saved = MemoryStore(db).begin("a")
             self.assertEqual(saved, second_log["state_after"])
+            self.assertEqual(set(saved), {"company", "receipt_no", "as_of", "source_url",
+                                          "evidence", "pending", "last_answer"})
             self.assertEqual(saved["evidence"][0]["page"], 7)
             self.assertEqual(saved["evidence"][0]["quote"], quote)
 
@@ -128,9 +133,11 @@ class MemoryContextTests(IsolatedAsyncioTestCase):
                 history, _ = inputs
                 restored = json.loads(history["content"])["previous_analysis"]
                 self.assertEqual(restored["evidence"], saved["evidence"])
+                reused_id = restored["evidence"][0]["source_id"]
                 return AnalysisAnswer(answer=quote, analysis=AnalysisUpdate(
-                    company=COMPANY, receipt_no=RECEIPT, as_of=None,
-                    source_ids=[restored["evidence"][0]["source_id"]], pending=[],
+                    company=COMPANY, receipt_no=RECEIPT, as_of=None, pending=[],
+                    competition_ratio=None, commitment_ratio=None,
+                    offer_price=OfferPrice(value=15000, unit="원/주", source_ids=[reused_id]),
                 ))
 
             third = await run_question(price_question, "a", "follow-up", invoke=reuse_evidence, **args)
@@ -145,15 +152,43 @@ class MemoryContextTests(IsolatedAsyncioTestCase):
             for ids in ([], [unknown], [price_id, unknown], [other_filing]):
                 with self.subTest(ids=ids):
                     answer = AnalysisAnswer(answer="원문 확인 없이 답함", analysis=AnalysisUpdate(
-                        company=COMPANY, receipt_no=RECEIPT, as_of=None, source_ids=ids, pending=[],
+                        company=COMPANY, receipt_no=RECEIPT, as_of=None, pending=[],
+                        competition_ratio=None, commitment_ratio=None,
+                        offer_price=OfferPrice(value=15000, unit="원/주", source_ids=ids) if ids else None,
                     ))
-                    path = await run_question("기관 참여 건수는?", "a", "follow-up",
+                    path = await run_question(price_question, "a", "follow-up",
                                               invoke=AsyncMock(return_value=answer), **args)
                     report = json.loads(path.read_text(encoding="utf-8"))
                     self.assertEqual(report["memory_write"], "unchanged")
                     self.assertEqual(report["state_after"], saved)
                     self.assertIn("memory_issue", report)
                     self.assertNotIn("PDF 7쪽", report["final_answer"])
+
+    async def test_valid_price_and_unknown_ratio_cannot_overwrite_saved_memory(self):
+        root = Path(self.enterContext(TemporaryDirectory()))
+        store = MemoryStore(root / "memory.sqlite3")
+        quote = "확정 공모가 15,000원"
+        previous = {
+            "company": COMPANY, "receipt_no": RECEIPT,
+            "evidence": [{"page": 7, "quote": quote, "retrieved_at": "2026-01-02T10:00:00+09:00"}],
+        }
+        number, _ = store.begin("a")
+        store.finish("a", number, previous)
+        price_id = source_id(RECEIPT, 7, quote)
+        unknown_id = source_id(RECEIPT, 8, "조회하지 않은 경쟁률")
+        update = AnalysisUpdate(
+            company=COMPANY, receipt_no=RECEIPT, as_of=None, pending=[], commitment_ratio=None,
+            competition_ratio=CompetitionRatio(value=25, unit="대 1", source_ids=[unknown_id]),
+            offer_price=OfferPrice(value=15000, unit="원/주", source_ids=[price_id]),
+        )
+        path = await run_question(
+            "공모가와 경쟁률은?", "a", "follow-up", db_path=store.path, log_dir=root,
+            invoke=AsyncMock(return_value=AnalysisAnswer(answer="공모가와 경쟁률", analysis=update)),
+        )
+        report = json.loads(path.read_text(encoding="utf-8"))
+        self.assertIn("memory_issue", report)
+        self.assertEqual(report["memory_write"], "unchanged")
+        self.assertEqual(store.begin("a")[1], previous)
 
     async def test_unconfirmed_target_preserves_previous_analysis(self):
         previous = {"company": COMPANY, "receipt_no": RECEIPT, "pending": ["기관 반응 미확인"]}
@@ -175,7 +210,7 @@ class MemoryContextTests(IsolatedAsyncioTestCase):
                                       "issues": []}
                             answer = AnalysisAnswer(answer="종목 분석", analysis=AnalysisUpdate(
                                 company="다른기업", receipt_no="20260101000003", as_of=None,
-                                source_ids=[], pending=[],
+                                competition_ratio=None, commitment_ratio=None, offer_price=None, pending=[],
                             ))
                         await record_tool(record, "find_subscription_candidates", {
                             "start": "2026-01-01", "end": "2026-01-05", "first_closing_only": True,
