@@ -1,0 +1,245 @@
+"""공시 분석의 대상, 인용된 표의 칸, 모델 수치를 독립된 원본 표와 대조한다."""
+
+import re
+from collections.abc import Iterable
+from dataclasses import dataclass
+from decimal import Decimal, ROUND_HALF_UP
+from typing import Literal
+
+from pydantic import BaseModel, ConfigDict, Field, NonNegativeInt, PositiveInt, ValidationError
+
+from runtime.filing_analysis import CommitmentRatio, CompetitionRatio, FilingAnalysis, OfferPrice
+from runtime.memory import source_id
+
+
+Reason = Literal[
+    "missing_target", "target_mismatch", "missing_reference", "zero_denominator",
+    "insufficient_evidence", "evidence_mismatch", "value_mismatch",
+]
+
+
+@dataclass
+class FilingValidation:
+    """대상이 불확실하면 verified는 None이다. 나머지는 제시한 항목별로 사유를 남긴다."""
+
+    verified: FilingAnalysis | None
+    issues: dict[str, Reason]
+
+
+# 원본의 한 표가 없더라도 다른 항목을 검증할 수 있도록 표별로 읽는다.
+class _Table(BaseModel):
+    model_config = ConfigDict(strict=True, allow_inf_nan=False, hide_input_in_errors=True)
+
+
+class _Participation(_Table):
+    page: PositiveInt
+    heading: str = Field(pattern=r"\S")
+    column: Literal["합계"]
+    competition_ratio: float = Field(ge=0)
+
+
+class _Quantity(_Table):
+    row: str = Field(pattern=r"\S")
+    shares: NonNegativeInt
+
+
+class _Commitment(_Table):
+    heading_page: PositiveInt
+    heading: str = Field(pattern=r"\S")
+    rows_page: PositiveInt
+    column: Literal["합계"]
+    committed: list[_Quantity] = Field(min_length=1)
+    uncommitted: _Quantity
+    total: _Quantity
+
+
+class _Price(_Table):
+    page: PositiveInt
+    row: Literal["주당 확정공모가액"]
+    unit: Literal["원/주"]
+    value: PositiveInt
+
+
+def _index_sources(
+    analysis: FilingAnalysis, lookups: Iterable[dict], previous: dict | None,
+) -> dict[str, tuple[int, str]]:
+    """이번 조회와 같은 대상의 이전 인용만 사용하고 실제 본문으로 ID를 재확인한다."""
+    sources = {}
+
+    def add(item, text, *, legacy=False):
+        if (item.get("company", analysis.company) != analysis.company
+                or item.get("receipt_no", analysis.receipt_no) != analysis.receipt_no):
+            return
+        page = item.get("page")
+        if type(page) is not int or page < 1 or not isinstance(text, str) or not text.strip():
+            return
+        key = source_id(analysis.receipt_no, page, text)
+        if item.get("source_id") == key or (legacy and "source_id" not in item):
+            sources[key] = (page, text)
+
+    if (previous and previous.get("company") == analysis.company
+            and previous.get("receipt_no") == analysis.receipt_no):
+        for item in previous.get("evidence") or []:
+            if isinstance(item, dict) and item.get("retrieved_at"):
+                add(item, item.get("quote"), legacy=True)
+    for result in lookups:
+        if (not isinstance(result, dict) or result.get("receipt_no") != analysis.receipt_no
+                or result.get("company", analysis.company) != analysis.company):
+            continue
+        for item in result.get("evidence") or []:
+            if isinstance(item, dict) and item.get("company") == analysis.company:
+                add(item, item.get("text"))
+    return sources
+
+
+class _MissingEvidence(Exception):
+    """인용된 조각에서 검증할 표나 칸을 유일하게 특정할 수 없다."""
+
+
+def _cited_pages(ids: list[str], sources: dict, required: set[int]) -> dict[int, list[str]]:
+    pages = {}
+    for key in dict.fromkeys(ids):
+        if key not in sources:
+            raise _MissingEvidence
+        page, text = sources[key]
+        # 현재 모의 공시는 각 표가 쪽마다 하나의 조각으로 제공된다.
+        if page in pages:
+            raise _MissingEvidence
+        pages[page] = [" ".join(line.split()) for line in text.splitlines() if line.strip()]
+    if pages.keys() != required:
+        raise _MissingEvidence
+    return pages
+
+
+def _row_index(lines: list[str], label: str) -> int:
+    matches = [i for i, line in enumerate(lines) if line == label or line.startswith(label + " ")]
+    if len(matches) != 1:
+        raise _MissingEvidence
+    return matches[0]
+
+
+def _number(cell: str) -> Decimal:
+    if not re.fullmatch(r"(?:[0-9]+|[0-9]{1,3}(?:,[0-9]{3})+)(?:\.[0-9]+)?", cell):
+        raise _MissingEvidence
+    return Decimal(cell.replace(",", ""))
+
+
+def _competition(metric: CompetitionRatio, sources: dict, reference: dict) -> Reason | None:
+    table = _Participation.model_validate(reference.get("participation"))
+    lines = _cited_pages(metric.source_ids, sources, {table.page})[table.page]
+    row = _row_index(lines, "경쟁률")
+    headings = [line.replace(" ", "") for line in lines[:row]]
+    if (lines[0] != table.heading or "(단위:건,주)" not in headings
+            or not any(h.startswith("구분") and h.endswith(table.column) for h in headings)):
+        raise _MissingEvidence
+    # PDF에서 경쟁률 행 이름과 숫자가 두 줄로 나뉘기도 한다.
+    rates = lines[row].split()[1:] or (lines[row + 1].split() if row + 1 < len(lines) else [])
+    quantities = lines[_row_index(lines[:row], "수량")].split()[1:]
+    if not rates or len(rates) != len(quantities):
+        raise _MissingEvidence
+    if _number(rates[-1]) != Decimal(str(table.competition_ratio)):
+        return "evidence_mismatch"
+    if metric.value != table.competition_ratio:
+        return "value_mismatch"
+    return None
+
+
+def _commitment(metric: CommitmentRatio, sources: dict, reference: dict) -> Reason | None:
+    table = _Commitment.model_validate(reference.get("commitment"))
+    committed = sum(row.shares for row in table.committed)
+    rows = [*table.committed, table.uncommitted, table.total]
+    if table.total.row != "계" or table.uncommitted.row != "미확약":
+        return "missing_reference"
+    if table.total.shares == 0:
+        return "zero_denominator"
+    if (committed + table.uncommitted.shares != table.total.shares
+            or not all(row.row.endswith(" 확약") for row in table.committed)
+            or len({row.row for row in rows}) != len(rows)):
+        return "missing_reference"
+
+    pages = _cited_pages(metric.source_ids, sources, {table.heading_page, table.rows_page})
+    header, lines = pages[table.heading_page], pages[table.rows_page]
+    # 합계 아래의 마지막 세 칸은 건수·수량·신청가격 순서다. 앞쪽 국내기관 표와 구분한다.
+    start = _row_index(lines, table.column)
+    for section in (header, lines[:start]):
+        if "(단위:건,주,원)" not in [line.replace(" ", "") for line in section]:
+            raise _MissingEvidence
+    if (header[0] != table.heading or lines[start] != table.column
+            or start + 2 >= len(lines) or not lines[start + 1].startswith("구분 ")):
+        raise _MissingEvidence
+    columns = lines[start + 2].split()
+    if not columns or columns != ["건수", "수량", "신청가격"] * (len(columns) // 3):
+        raise _MissingEvidence
+    body = lines[start + 3:]
+    for row in rows:
+        line = body[_row_index(body, row.row)]
+        cells = line[len(row.row):].split()
+        if len(cells) != len(columns):
+            raise _MissingEvidence
+        if _number(cells[-2]) != row.shares:
+            return "evidence_mismatch"
+
+    ratio = Decimal(committed) * 100 / table.total.shares
+    rounded = {ratio.quantize(precision, rounding=ROUND_HALF_UP)
+               for precision in (Decimal("0.1"), Decimal("0.01"))}
+    if Decimal(str(metric.value)) not in rounded:
+        return "value_mismatch"
+    return None
+
+
+def _price(metric: OfferPrice, sources: dict, reference: dict) -> Reason | None:
+    table = _Price.model_validate(reference.get("offer_price"))
+    lines = _cited_pages(metric.source_ids, sources, {table.page})[table.page]
+    # 검색 조각은 절 제목 다음부터 시작하므로 표 머리글과 고유한 확정가 행으로 식별한다.
+    row = _row_index(lines, table.row)
+    if lines[0].replace(" ", "") != "구분내용" or not lines[row].endswith("원"):
+        raise _MissingEvidence
+    if _number(lines[row][len(table.row):-1].strip()) != table.value:
+        return "evidence_mismatch"
+    if metric.value != table.value or metric.unit != table.unit:
+        return "value_mismatch"
+    return None
+
+
+def validate_filing(
+    analysis: FilingAnalysis, *, target: dict | None, reference: dict | None,
+    lookups: Iterable[dict] = (), previous: dict | None = None,
+) -> FilingValidation:
+    """target은 일정 등으로 확정한 한 종목, lookups는 이번 공시 검색의 반환값들이다.
+
+    검증용 reference는 검색 사본과 분리해 받는다. 답변 작성과 저장은 호출자가 담당한다.
+    """
+    for field in ("company", "receipt_no"):
+        if not target or not target.get(field):
+            return FilingValidation(None, {field: "missing_target"})
+        if target[field] != getattr(analysis, field):
+            return FilingValidation(None, {field: "target_mismatch"})
+        if reference and reference.get(field) and target[field] != reference[field]:
+            return FilingValidation(None, {field: "target_mismatch"})
+
+    sources = _index_sources(analysis, lookups, previous)
+    verified = {}
+    issues = {}
+    for field, check in (("competition_ratio", _competition), ("commitment_ratio", _commitment),
+                         ("offer_price", _price)):
+        metric = getattr(analysis, field)
+        verified[field] = None
+        if metric is None:
+            continue
+        if not reference or not reference.get("company") or not reference.get("receipt_no"):
+            issues[field] = "missing_reference"
+            continue
+        try:
+            reason = check(metric, sources, reference)
+        except ValidationError:
+            reason = "missing_reference"
+        except _MissingEvidence:
+            reason = "insufficient_evidence"
+        if reason is None:
+            verified[field] = metric.model_copy(deep=True)
+        else:
+            issues[field] = reason
+
+    # AnalysisUpdate의 pending이나 검색 본문은 검증 결과로 복사하지 않는다.
+    result = FilingAnalysis(company=analysis.company, receipt_no=analysis.receipt_no, **verified)
+    return FilingValidation(result, issues)
