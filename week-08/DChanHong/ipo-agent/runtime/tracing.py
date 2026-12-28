@@ -42,6 +42,8 @@ def _citation_summary(checks):
         "submitted_count": len(check["source_ids"]),
         "pages_checked": check["required_pages"] is not None,
         "unknown_count": len(check["unknown_ids"]),
+        "supporting_count": len(check.get("supporting_pages", [])),
+        "conflicting_count": len(check.get("conflicting_pages", [])),
         "problems": check["problems"],
     } for name, check in checks.items()}
 

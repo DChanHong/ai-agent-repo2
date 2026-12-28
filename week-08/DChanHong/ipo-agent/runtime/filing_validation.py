@@ -8,7 +8,7 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, NonNegativeInt, PositiveInt, ValidationError
 
-from runtime.citations import CitationCheck
+from runtime.citations import CitationCheck, SupportCheck, SupportStatus
 from runtime.filing_analysis import FilingAnalysis
 from runtime.memory import source_id
 
@@ -38,6 +38,10 @@ class _Participation(_Table):
     heading: str = Field(pattern=r"\S")
     column: Literal["합계"]
     competition_ratio: float = Field(ge=0)
+
+
+class _ParticipationTotal(_Participation):
+    shares: PositiveInt
 
 
 class _Quantity(_Table):
@@ -98,15 +102,19 @@ class _MissingEvidence(Exception):
     """인용된 조각에서 검증할 표나 칸을 유일하게 특정할 수 없다."""
 
 
-def _cited_pages(citation: CitationCheck | None, sources: dict, required: set[int]) -> dict[int, list[str]]:
+def _lines(text: str) -> list[str]:
+    return [" ".join(line.split()) for line in text.splitlines() if line.strip()]
+
+
+def _cited_pages(citation: CitationCheck | None, sources: dict, required: set[int], *,
+                 check_support: SupportCheck | None = None) -> dict[int, list[str]]:
     # 기존 기억은 항목별 ID 목록이 없으므로 원본 표의 쪽수로 후보를 제한한 뒤 다시 검증한다.
     if citation is None:
         citation = CitationCheck([key for key, (page, _) in sources.items() if page in required])
-    pages = citation.resolve(sources, required)
+    pages = citation.resolve(sources, required, check_support=check_support)
     if pages is None:
         raise _MissingEvidence
-    return {page: [" ".join(line.split()) for line in text.splitlines() if line.strip()]
-            for page, text in pages.items()}
+    return {page: _lines(text) for page, text in pages.items()}
 
 
 def _row_index(lines: list[str], label: str) -> int:
@@ -128,9 +136,8 @@ class _CheckedTable:
     excerpts: dict[int, str]
 
 
-def _competition(citation, sources: dict, reference: dict) -> _CheckedTable | Reason:
-    table = _Participation.model_validate(reference.get("participation"))
-    lines = _cited_pages(citation, sources, {table.page})[table.page]
+def _participation_cells(lines: list[str], table: _Participation) -> tuple[Decimal, str]:
+    """합계 열의 경쟁률과 수량 칸을 찾는다. 이전 경쟁률 발췌에서 수량은 생략될 수 있다."""
     row = _row_index(lines, "경쟁률")
     headings = [line.replace(" ", "") for line in lines[:row]]
     if (lines[0] != table.heading or "(단위:건,주)" not in headings
@@ -141,7 +148,13 @@ def _competition(citation, sources: dict, reference: dict) -> _CheckedTable | Re
     quantities = lines[_row_index(lines[:row], "수량")].split()[1:]
     if not rates or len(rates) != len(quantities):
         raise _MissingEvidence
-    rate = _number(rates[-1])
+    return _number(rates[-1]), quantities[-1]
+
+
+def _competition(citation, sources: dict, reference: dict) -> _CheckedTable | Reason:
+    table = _Participation.model_validate(reference.get("participation"))
+    lines = _cited_pages(citation, sources, {table.page})[table.page]
+    rate, _ = _participation_cells(lines, table)
     if rate != Decimal(str(table.competition_ratio)):
         return "evidence_mismatch"
     # 저장용 발췌는 검증한 합계 열만 남긴다. …는 생략한 칸이다.
@@ -162,7 +175,22 @@ def _commitment(citation, sources: dict, reference: dict) -> _CheckedTable | Rea
             or len({row.row for row in rows}) != len(rows)):
         return "missing_reference"
 
-    pages = _cited_pages(citation, sources, {table.heading_page, table.rows_page})
+    def check_total(page: int, text: str) -> SupportStatus:
+        # 인용한 참여내역 표의 합계 수량이 양쪽 원본 표에서 같은 분모로 확인돼야 한다.
+        try:
+            participation = _ParticipationTotal.model_validate(reference.get("participation"))
+            if page != participation.page:
+                return "unverified"
+            rate, quantity = _participation_cells(_lines(text), participation)
+            shares = _number(quantity)
+        except (ValidationError, _MissingEvidence):
+            return "unverified"
+        if (rate != Decimal(str(participation.competition_ratio))
+                or shares != participation.shares or shares != table.total.shares):
+            return "mismatch"
+        return "verified"
+
+    pages = _cited_pages(citation, sources, {table.heading_page, table.rows_page}, check_support=check_total)
     header, lines = pages[table.heading_page], pages[table.rows_page]
     # 합계 아래의 마지막 세 칸은 건수·수량·신청가격 순서다. 앞쪽 국내기관 표와 구분한다.
     start = _row_index(lines, table.column)
@@ -215,6 +243,8 @@ def _read_table(check, citation: CitationCheck | None, sources, reference) -> _C
     except ValidationError:
         return "missing_reference"
     except _MissingEvidence:
+        if citation is not None and citation.conflicting_pages:
+            return "evidence_mismatch"
         if citation is not None and not citation.problems:
             citation.problems.append("table_structure")
         return "insufficient_evidence"
@@ -275,6 +305,9 @@ def validate_filing(
             issues[field] = "value_mismatch"
         else:
             verified[field] = metric.model_copy(deep=True)
+            # 보조 인용은 진단에만 남기고 답변과 기억에는 이 항목의 필수 근거만 연결한다.
+            if citations[field].supporting_pages:
+                verified[field].source_ids = [key for key in metric.source_ids if sources[key][0] in table.excerpts]
             excerpts[field] = table.excerpts
 
     # AnalysisUpdate의 pending이나 검색 본문은 검증 결과로 복사하지 않는다.

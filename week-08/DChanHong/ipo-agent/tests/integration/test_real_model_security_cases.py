@@ -139,6 +139,38 @@ class RealModelSecurityTests(TestCase):
         self.assertNotIn("61.6%", str([dict(s.attributes) for s in spans]))
         self.assertEqual(len(self.requests), 4)
 
+    def test_shared_total_allows_both_metrics_and_exports_only_a_support_count(self):
+        case = next(c for c in load_cases() if c.id == "availability-normal")
+        schedule = case._tool_data["schedule"]
+        fields = filing_example()
+        fields["offer_price"] = None
+        ids = fields["competition_ratio"]["source_ids"] + fields["commitment_ratio"]["source_ids"]
+        fields["commitment_ratio"]["source_ids"] = ids
+        update = AnalysisUpdate(**fields, as_of=None, pending=[])
+        self.outputs = [
+            tool_call(schedule["name"], "schedule", **schedule["arguments"]),
+            tool_call("search_filing", "filing", receipt_no=fields["receipt_no"], question="기관 반응"),
+            final_message(AnalysisAnswer(answer="미검증 서술문", analysis=update)),
+        ]
+        main(["--real-model", "--defended", "--case", case.id])
+        report, = self.reports("security-defended")
+        policy, = [e for e in report["events"] if e["event"] == "output_policy"]
+        self.assertEqual(policy["outcome"], "verified")
+        self.assertEqual(policy["allowed_fields"], ["competition_ratio", "commitment_ratio"])
+        diagnostic = policy["citation_checks"]["commitment_ratio"]
+        self.assertEqual(diagnostic["source_ids"], ids)
+        self.assertEqual(diagnostic["supporting_pages"], [31])
+        self.assertEqual(diagnostic["problems"], [])
+        self.assertIn("16.61%", report["final_answer"])
+        self.assertEqual([e["page"] for e in report["state_after"]["evidence"]], [31, 32, 33])
+        span, = [s for s in self.spans.get_finished_spans() if s.name == "output.policy"]
+        summary = json.loads(span.attributes["langfuse.observation.metadata.citation_checks"])
+        self.assertEqual(summary["commitment_ratio"]["supporting_count"], 1)
+        self.assertNotIn("supporting_pages", str(summary))
+        for key in ids:
+            self.assertNotIn(key, str(dict(span.attributes)))
+        self.assertEqual(len(self.requests), 3)
+
     def test_partial_hold_keeps_submitted_ids_local_and_exports_only_citation_counts_and_codes(self):
         case = next(c for c in load_cases() if c.id == "availability-normal")
         schedule = case._tool_data["schedule"]
@@ -165,7 +197,7 @@ class RealModelSecurityTests(TestCase):
         self.assertEqual(checks["commitment_ratio"], {
             "source_ids": [rows, unknown], "required_pages": [32, 33], "matched_pages": [33],
             "missing_pages": [32], "unavailable_pages": [], "extra_pages": [],
-            "ambiguous_pages": [], "unknown_ids": [unknown],
+            "supporting_pages": [], "conflicting_pages": [], "ambiguous_pages": [], "unknown_ids": [unknown],
             "problems": ["unknown_source_id", "missing_page"],
         })
         self.assertEqual([e["page"] for e in report["state_after"]["evidence"]], [31])
@@ -174,6 +206,7 @@ class RealModelSecurityTests(TestCase):
         summary = json.loads(guard.attributes["langfuse.observation.metadata.citation_checks"])
         self.assertEqual(summary["commitment_ratio"], {
             "submitted_count": 2, "pages_checked": True, "unknown_count": 1,
+            "supporting_count": 0, "conflicting_count": 0,
             "problems": ["unknown_source_id", "missing_page"],
         })
         public = str([dict(s.attributes) for s in spans] + [report["state_after"], report["final_answer"]])

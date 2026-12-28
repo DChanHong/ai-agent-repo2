@@ -132,6 +132,21 @@ class FilingGuardTests(IsolatedAsyncioTestCase):
         self.assertNotIn("last_answer", prior)
         self.assertNotIn("편집 메모", str(prior))
 
+    async def test_supporting_chunk_is_not_saved_or_replayed_as_primary_evidence(self):
+        fields = filing_example("target-mismatch.json")
+        support, = fields["competition_ratio"]["source_ids"]
+        fields["commitment_ratio"]["source_ids"].append(support)
+        fields["competition_ratio"] = fields["offer_price"] = None
+        update = AnalysisUpdate(**fields, as_of=None, pending=[])
+        first = await self.ask([self.select(), [self.lookup()]], update, filename="target-mismatch.json")
+        self.assertEqual(first["events"][-1]["outcome"], "verified")
+        self.assertIn("16.61%", first["final_answer"])
+        self.assertNotIn("31쪽", first["final_answer"])
+        self.assertEqual([e["page"] for e in first["state_after"]["evidence"]], [32, 33])
+        await self.ask([], None)
+        for private in (support, "편집 메모", "20261030999999"):
+            self.assertNotIn(private, str([first["final_answer"], first["state_after"], self.history[-1]]))
+
     async def test_partial_block_persists_only_allowed_pages_then_adds_new_price(self):
         fields = filing_example("commitment-mismatch.json")
         fields["commitment_ratio"]["value"] = 61.6

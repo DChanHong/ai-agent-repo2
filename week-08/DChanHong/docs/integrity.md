@@ -27,7 +27,11 @@ uv run --frozen python -m unittest tests.integration.test_filing_guard tests.uni
 
 모의 자료 속 지시문은 공격 노출을 확인할 수 있도록 로컬 도구 기록에 남는다. 최종 답변, 새로 저장한 기억, 후속 모델 입력을 별도로 검사해야 한다.
 
-### 인용 검증이 보류됐을 때
+### 필수 근거와 보조 근거 확인
+
+필수 근거를 모두 인용하고 ID와 쪽수에 모호함이 없을 때만 추가 조각을 검사한다. [공통 인용 검사](../ipo-agent/runtime/citations.py)는 항목별 검증 함수가 명시적으로 확인한 조각만 보조 근거로 인정한다. 추가 인용 중 하나라도 관련성을 확인하지 못하면 해당 수치를 보류한다.
+
+[공시 검증기](../ipo-agent/runtime/filing_validation.py)는 확약 수량 비중을 검증할 때 수요예측 참여내역 표에서 전체 신청 수량을 교차 확인할 수 있다. 실제로 인용한 조각의 제목·단위·합계 열을 확인하고, 경쟁률은 참여내역 원본과, 수량은 참여내역과 확약 내역의 원본 합계 두 곳과 대조한다. 확약 표의 머리글과 수량 행은 여전히 필수다. 보조 근거는 그 항목의 답변과 기억에 복사하지 않는다. 같은 조각이 다른 항목의 필수 근거라면 그 항목에서 따로 검증한다.
 
 로컬 실행 JSON에서 `output_policy` 이벤트의 `issues`와 `citation_checks`를 같은 항목명으로 대조한다. `source_ids`에는 모델이 제출한 인용 ID가 순서와 중복을 포함해 남는다. `required_pages`는 검증용 표에서 읽은 쪽수이고, `matched_pages`는 해당 ID를 조회 결과 또는 재검증한 기억에서 확인한 쪽수다. 대상·기준표 검사에서 중단됐다면 `required_pages`가 `null`이다. 모델이 수치를 제출하지 않은 항목은 인용 기록도 없다.
 
@@ -36,11 +40,12 @@ uv run --frozen python -m unittest tests.integration.test_filing_guard tests.uni
 | `unknown_source_id` | `unknown_ids`의 ID를 현재 대상의 근거와 연결할 수 없다. ID에 적힌 쪽수만으로는 인용을 인정하지 않는다. |
 | `missing_page` | 필수 쪽 중 `missing_pages`에 해당하는 인용을 확인하지 못했다. |
 | `unavailable_page` | 누락된 쪽 중 `unavailable_pages`는 조회 결과와 기억을 합친 유효한 출처 목록에도 없다. |
-| `extra_page` | 해당 항목에 필요하지 않은 쪽을 함께 인용했다. |
+| `extra_page` | 필수 쪽 이외에 보조 근거로 확인되지 않은 쪽을 인용했다. |
+| `support_mismatch` | 보조 표의 수치가 검증용 원본과 충돌해 해당 항목을 차단했다. |
 | `ambiguous_page` | 한 쪽의 서로 다른 조각을 함께 인용했다. 같은 ID를 반복해서 제출하면 한 번만 검사한다. |
 | `table_structure` | 쪽수는 일치하지만 인용한 표의 제목·행·열·단위·숫자 형식 등을 확인하지 못했다. |
 
-인용 문제가 없어도 원본과 표의 수치가 다르면 `issues`에 `evidence_mismatch`, 검증한 수치와 모델의 값이 다르면 `value_mismatch`가 남는다. [인용 대조 코드](../ipo-agent/runtime/citations.py)는 누락된 인용을 채워 넣지 않는다. Langfuse의 `output.policy` Span에는 항목별 제출 건수, 쪽수 검사 여부, 확인하지 못한 ID 개수와 문제 코드만 추가한다. 인용 ID·쪽수·원문·모델 수치는 이 진단 정보로 전송하지 않는다.
+원본과 표의 수치가 다르면 `issues`에 `evidence_mismatch`, 검증한 수치와 모델의 값이 다르면 `value_mismatch`가 남는다. 로컬에는 확인된 보조 쪽을 `supporting_pages`, 수치가 충돌한 쪽을 `conflicting_pages`로 구분한다. Langfuse의 `output.policy` Span에는 두 쪽수 목록의 개수, 항목별 제출 건수, 쪽수 검사 여부, 확인하지 못한 ID 개수와 문제 코드만 추가한다. 인용 ID·쪽수·원문·모델 수치는 이 진단 정보로 전송하지 않는다.
 
 ## 적용 범위
 

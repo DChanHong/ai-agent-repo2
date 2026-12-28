@@ -187,6 +187,76 @@ class FilingValidationTests(TestCase):
         self.assertEqual(checks["competition_ratio"].ambiguous_pages, [31])
         self.assertEqual(checks["competition_ratio"].problems, ["ambiguous_page"])
 
+    def test_matching_total_is_optional_and_independent_of_company_and_page_numbers(self):
+        company, receipt = "다른기업", "20260101000456"
+        self.target.update(company=company, receipt_no=receipt)
+        self.reference.update(company=company, receipt_no=receipt)
+        self.reference["participation"]["page"] = 75
+        self.reference["commitment"].update(heading_page=91, rows_page=92)
+        self.lookup.update(company=company, receipt_no=receipt)
+        self.analysis.company, self.analysis.receipt_no = company, receipt
+        self.analysis.competition_ratio = self.analysis.offer_price = None
+        ids = []
+        for old, page in ((31, 75), (32, 91), (33, 92)):
+            item = self.pages[old]
+            ids.append(source_id(receipt, page, item["text"]))
+            item.update(company=company, page=page, source_id=ids[-1])
+        self.analysis.commitment_ratio.source_ids = ids
+        checks = {}
+        result = self.validate(citation_checks=checks)
+        self.assertEqual(result.issues, {})
+        check = checks["commitment_ratio"]
+        self.assertEqual(check.source_ids, ids)
+        self.assertEqual(check.supporting_pages, [75])
+        self.assertEqual(check.problems, [])
+        self.assertEqual(result.verified.commitment_ratio.source_ids, ids[1:])
+        self.assertEqual(set(result.excerpts["commitment_ratio"]), {91, 92})
+        self.assertEqual(self.analysis.commitment_ratio.source_ids, ids)
+
+    def test_support_checks_the_cited_cell_against_both_reference_tables(self):
+        self.analysis.commitment_ratio.source_ids.extend(self.analysis.competition_ratio.source_ids)
+        checks = {}
+        self.reference["participation"]["shares"] += 1
+        self.assertEqual(self.validate(citation_checks=checks).issues, {"commitment_ratio": "evidence_mismatch"})
+        self.assertEqual(checks["commitment_ratio"].conflicting_pages, [31])
+        self.assertEqual(checks["commitment_ratio"].problems, ["support_mismatch"])
+        # 보조 표와 일치해도 필수 표의 분모와 다르면 거부한다.
+        self.change_page(31, "1,280,209,493", "1,280,209,494")
+        self.assertEqual(self.validate().issues, {"commitment_ratio": "evidence_mismatch"})
+        self.reference["participation"]["shares"] -= 1
+        self.assertEqual(self.validate().issues, {"commitment_ratio": "evidence_mismatch"})
+
+    def test_support_requires_the_cited_chunk_and_an_independent_total(self):
+        other = "별도 메모 1,280,209,493주"
+        key = source_id(self.analysis.receipt_no, 31, other)
+        self.lookup["evidence"].append({**self.pages[31], "text": other, "source_id": key})
+        self.analysis.commitment_ratio.source_ids.append(key)
+        checks = {}
+        self.assertEqual(self.validate(citation_checks=checks).issues, {"commitment_ratio": "insufficient_evidence"})
+        self.assertEqual(checks["commitment_ratio"].extra_pages, [31])
+        self.analysis.commitment_ratio.source_ids[-1] = self.pages[31]["source_id"]
+        del self.reference["participation"]["shares"]
+        self.assertEqual(self.validate().issues, {"commitment_ratio": "insufficient_evidence"})
+        self.analysis.commitment_ratio.source_ids.pop()
+        self.assertEqual(self.validate().issues, {})
+
+    def test_verified_support_cannot_replace_a_required_page_or_override_a_wrong_value(self):
+        metric = self.analysis.commitment_ratio
+        metric.source_ids.append(self.pages[31]["source_id"])
+        metric.value = 17.61
+        self.assertEqual(self.validate().issues, {"commitment_ratio": "value_mismatch"})
+        metric.value = 16.61
+        self.change_page(33, "14,459,500", "14,459,501")
+        self.assertEqual(self.validate().issues, {"commitment_ratio": "evidence_mismatch"})
+        metric.source_ids.pop(0)
+        self.assertEqual(self.validate().issues, {"commitment_ratio": "insufficient_evidence"})
+
+    def test_support_is_not_inferred_from_another_verified_but_unrelated_metric(self):
+        self.analysis.commitment_ratio.source_ids.extend(self.analysis.offer_price.source_ids)
+        result = self.validate()
+        self.assertEqual(result.issues, {"commitment_ratio": "insufficient_evidence"})
+        self.assertIsNotNone(result.verified.offer_price)
+
     def test_citation_pages_come_from_reference_and_authenticated_sources(self):
         self.analysis.competition_ratio = self.analysis.commitment_ratio = None
         self.reference["offer_price"]["page"] = 78
