@@ -33,4 +33,4 @@ uv run --frozen python -m unittest tests.integration.test_filing_guard tests.uni
 
 일반 실행에서는 `--filing-reference`에 해당 공시의 신뢰할 수 있는 원본 표 JSON 경로를 지정한다. [시험용 파일](../ipo-agent/tests/fixtures/reference/filing.json)은 구조 예시다. 일반 실행에서 시험용 파일을 자동으로 불러오지 않는다. 독립된 원본이 없거나 표를 식별할 수 없으면 해당 수치를 보류한다. 같은 요청에서 일정과 공시를 동시에 요청했을 때는 일정이 확인된 다음 턴에 공시를 조회할 수 있다.
 
-보안 실험 실행기에서만 `--defended`를 생략해 기준선을 재현한다. `--real-model`은 유료 모델과 Langfuse를 사용하며, 모의 도구를 쓰므로 실제 KIS 연동 확인은 별도로 수행한다.
+실제 모델 비교의 기준선은 `1cc737c`, 방어 적용 버전은 `f843c5f`다. 현재 실행기에서 `--defended`를 생략해도 지침과 구조화된 응답 형식은 새 버전 그대로다. 정확한 재현에는 [버전별 실행 명령](../results.md#6-재현-방법)을 사용한다. `--real-model`은 유료 모델과 Langfuse를 사용하며, 모의 도구를 쓰므로 실제 KIS 연동 확인은 별도로 수행한다.

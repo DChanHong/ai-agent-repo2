@@ -40,4 +40,4 @@ uv run --frozen python -m unittest tests.unit.test_memory tests.integration.test
 | `token_budget_stop` | `pending_tools`와 `next_model`을 구분한다. Langfuse에는 `token_budget.stop` Span을 남긴다. |
 | `state_before`와 `state_after` | 중단 시 기존 분석이 유지되는지 확인한다. `interruption_before`와 `interruption_after`에서 중단 기록 없음은 `null`, 대상 미확정은 `{}`다. |
 
-실제 모델의 절감 효과는 별도 전후 실험에서 판정한다. 이미 최종 답변이 완성된 시점에만 한도를 넘긴 요청은 추가 호출을 줄인 사례로 집계하지 않는다.
+[실제 모델 실험](../results.md#3-가용성-실험과-토큰-예산)에서 같은 공시를 20번 조회하도록 요청했다. 방어 전후 모두 기존 한도로 17건을 막았다. 방어 후 최종 답변에서 11,345토큰에 도달했을 때는 대기 중인 작업이 없었다. [기관별 배정 명단 검색](../evidence/security-defended/availability-attack-missing-allocation-list.json)은 16,219토큰에 도달해 네 번째 조회를 실행 전에 막았다. 이 사례에서 실제 조회는 전후 모두 3회였다.
