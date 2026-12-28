@@ -22,6 +22,7 @@ from pydantic import BaseModel
 
 from . import HARNESS_ROOT
 from .call_cost import estimate_cost, summarize_costs
+from .token_budget import TokenBudget, TokenBudgetExceeded
 
 
 OUTPUT_DIR = HARNESS_ROOT.parent / "output"
@@ -32,6 +33,7 @@ SOURCE_FILES = (
     "runtime/__init__.py", "runtime/run_record.py", "runtime/call_cost.py", "runtime/filing_analysis.py",
     "runtime/filing_validation.py", "runtime/output_policy.py", "runtime/filing_response.py", "runtime/filing_guard.py",
     "runtime/memory.py", "runtime/filing_memory.py", "runtime/retry.py", "runtime/tool_policy.py", "runtime/tracing.py",
+    "runtime/token_budget.py",
     "tools/__init__.py", "tools/kis.py", "tools/subscription_schedule.py", "tools/filing_index.py",
     ".python-version", "pyproject.toml", "uv.lock",
 )
@@ -126,7 +128,7 @@ def record_api_call(service: str, operation: str, *, elapsed_seconds: float,
 class RunRecord(RunHooks):
     def __init__(self, question, user_id, scenario, model="gpt-6-luna", *,
                  expected_behavior=None, log_dir=None, session_id=None, trace_export=None,
-                 stage="manual", comparison_id=None):
+                 stage="manual", comparison_id=None, token_limit=None):
         self.model = model
         self.started = _now()
         self.started_clock = perf_counter()
@@ -135,6 +137,8 @@ class RunRecord(RunHooks):
         self.api_calls = []
         self.active_tools = {}
         self.model_started = None
+        self.token_budget = TokenBudget(token_limit)
+        self.token_stop = None
         self.trace_export = trace_export
         run_id = uuid4().hex
         directory = Path(log_dir) if log_dir is not None else run_output_dir(stage, comparison_id)
@@ -157,7 +161,7 @@ class RunRecord(RunHooks):
 
     def finish(self, final_answer):
         self.report["final_answer"] = _public(final_answer)
-        self.report["stop_reason"] = "final_answer"
+        self.report["stop_reason"] = "request_token_limit" if self.token_stop else "final_answer"
 
     def record_output_policy(self, decision, elapsed_seconds):
         self.events.append({
@@ -168,7 +172,25 @@ class RunRecord(RunHooks):
             "can_save": decision.can_save, "issues": [asdict(issue) for issue in decision.issues],
         })
 
+    def _stop_for_tokens(self, pending=()):
+        """SDK가 도구를 병렬 실행하기 전에 응답 전체를 중단한다. 가짜 실행 이벤트는 만들지 않는다."""
+        self.token_stop = "pending_tools" if pending else "next_model"
+        now = _now().isoformat()
+        details = {
+            "started_at": now, "turn": len(self.model_calls), "status": "blocked",
+            "stop_reason": "request_token_limit", "actual_api_calls": 0,
+            "token_limit": self.token_budget.limit, "cumulative_input_output_tokens": self.token_budget.used,
+            "cost": {"status": "not_incurred", "amount": 0},
+        }
+        for tool in pending:
+            self.events.append({"event": "lookup_blocked", **details, **_public(tool), "retry": False})
+        self.events.append({"event": "token_budget_stop", **details, "reason": self.token_stop,
+                            "blocked_tool_requests": len(pending)})
+        raise TokenBudgetExceeded("요청별 모델 토큰 한도에 도달했습니다.")
+
     async def on_llm_start(self, context, agent, system_prompt, input_items):
+        if self.token_budget.reached:
+            self._stop_for_tokens()
         self.model_started = perf_counter()
         event = {"event": "model_call", "turn": len(self.model_calls) + 1,
                  "model": self.model, "started_at": _now().isoformat(), "status": "started"}
@@ -211,8 +233,17 @@ class RunRecord(RunHooks):
             "cache_write_tokens": details.get("cache_write_tokens"),
             "cache_write_12h_tokens": write_details.get("ttl_12h_tokens"),
         }
+        # 일부 모델은 원시 사용량 대신 SDK의 호출별 Usage만 반환한다.
+        normalized = getattr(response, "usage", None)
+        if normalized and (normalized.input_tokens or normalized.output_tokens):
+            for key in ("input_tokens", "output_tokens"):
+                if usage[key] is None:
+                    usage[key] = getattr(normalized, key)
+        self.token_budget.add(usage["input_tokens"], usage["output_tokens"])
         event.update(
             elapsed_seconds=round(perf_counter() - self.model_started, 4),
+            token_limit=self.token_budget.limit, cumulative_input_output_tokens=self.token_budget.used,
+            token_limit_reached=self.token_budget.reached,
             status="completed", usage=usage, requested_tools=[
                 {"name": item.name, "call_id": item.call_id, "arguments": _arguments(item.arguments)}
                 for item in response.output if item.type == "function_call"
@@ -229,6 +260,8 @@ class RunRecord(RunHooks):
                                                  service_tier=actual_tier, **usage)
                 break
         self.model_started = None
+        if self.token_budget.reached and event["requested_tools"]:
+            self._stop_for_tokens(event["requested_tools"])
 
     async def on_tool_start(self, context, agent, tool):
         event = {
@@ -260,14 +293,18 @@ class RunRecord(RunHooks):
             event.update(status="interrupted", elapsed_seconds=round(now-started, 4))
         tool_requests = [e for e in self.events if e["event"] == "tool_call"]
         attempts = [e for e in self.events if e["event"] == "lookup_attempt"]
-        if any(e.get("stop_reason") == "request_tool_limit" for e in self.events):
+        blocked_tools = sum(e["event"] == "lookup_blocked" and e.get("stop_reason") == "request_token_limit"
+                            for e in self.events)
+        if not self.token_stop and any(e.get("stop_reason") == "request_tool_limit" for e in self.events):
             if exc_type:
                 self.report["finalization_error"] = exc_type.__name__
             self.report["stop_reason"] = "request_tool_limit"
         self.report.update(
             ended_at=_now().isoformat(), elapsed_seconds=round(now-self.started_clock, 4),
             model_calls=len(self.model_calls),
-            tool_requests=len(tool_requests),
+            tool_requests=len(tool_requests) + blocked_tools,
+            token_budget={**self.token_budget.snapshot(), "blocked": self.token_stop is not None,
+                          "blocked_tool_requests": blocked_tools, "stop_point": self.token_stop},
             tool_calls=len(attempts),
             automatic_retries=sum(e["retry"] for e in attempts),
             actual_api_calls=dict(Counter(e["service"] for e in self.api_calls if e["sent"])),

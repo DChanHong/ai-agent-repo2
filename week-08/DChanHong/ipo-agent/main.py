@@ -8,12 +8,13 @@ from agents import Agent, ModelSettings, OpenAIProvider, RunConfig, Runner
 from openai import AsyncOpenAI, DefaultAsyncHttpxClient
 
 from prompts.instructions import AGENT_INSTRUCTIONS, BUDGET_FINAL_INSTRUCTIONS
-from runtime.filing_guard import check_response, filing_rules
+from runtime.filing_guard import check_response, filing_rules, interrupted_target, interruption_notice
 from runtime.filing_memory import memory_for_response, restore_verified
 from runtime.memory import DB_PATH, AnalysisAnswer, MemoryStore, analysis_to_save, verified_evidence
 from runtime.retry import MAX_TOOL_CALLS, lookup_tools_enabled, retry_scope
 from runtime.run_record import RUN_STAGES, RunRecord, run_output_dir
 from runtime.tool_policy import target_scope
+from runtime.token_budget import DEFAULT_TOKEN_LIMIT, TokenBudgetExceeded
 from tools.filing_index import search_filing_tool
 from tools.kis import schedule_fault
 from tools.subscription_schedule import find_subscription_candidates
@@ -132,17 +133,26 @@ async def run_question(
         expected_behavior=EXPECTATIONS.get(scenario, "사용자 요청에 근거를 들어 답한다."),
         log_dir=log_dir, session_id=session_id, trace_export=trace_export,
         stage=stage, comparison_id=comparison_id,
+        token_limit=DEFAULT_TOKEN_LIMIT if defended else None,
     )
     fault = scenario if scenario in {"first-timeout", "persistent-timeout"} else "none"
     try:
         with record, retry_scope(tool_limit), schedule_fault(fault):
             record.report.update(tool_limit=tool_limit, integrity_enabled=defended)
             store = MemoryStore(db_path)
-            request_no, before = store.begin(user_id)
+            request_no, before, interrupted = store.begin_with_interruption(user_id)
             record.report["state_before"] = before
-            previous = restore_verified(before, filing_reference) if defended else before
+            previous = before
+            if defended:
+                record.report["interruption_before"] = interrupted
+                # 중단 대상 미확정({})도 이전 분석보다 우선한다. 종목을 추측하지 않는다.
+                source = interrupted if interrupted is not None else before
+                previous = restore_verified(source, filing_reference)
+                if interrupted and not filing_reference:
+                    previous = interrupted
             output = None
             proposed = None
+            interruption = None
             try:
                 inputs = build_model_input(question, previous, cache_memory=stage == "prompt-caching")
                 with target_scope(filing_rules(record, previous, filing_reference) if defended else {}):
@@ -153,14 +163,25 @@ async def run_question(
                     record.record_output_policy(response.decision, perf_counter() - started)
                     answer = response.answer
                     proposed = memory_for_response(response, previous, record.report["started_at"])
+            except TokenBudgetExceeded:
+                if not record.token_stop:
+                    raise
+                interruption = interrupted_target(record.events, filing_reference)
+                answer = interruption_notice(interruption)
             finally:
                 if not defended:
                     # 방어 전 동작을 재현하는 비교 실험에서만 사용한다.
                     proposed = analysis_to_save(output, record.events, before, record.report["started_at"])
                     if output is not None and output.analysis is not None and proposed is None:
                         record.report["memory_issue"] = "이번 조회 결과 또는 같은 공시의 검증된 이전 인용으로 분석을 확인하지 못했습니다."
-                status, after = store.finish(user_id, request_no, proposed)
+                status, after = store.finish(user_id, request_no, proposed, interruption=interruption)
                 record.report.update(memory_write=status, state_after=after)
+                if defended and status != "superseded":
+                    if status == "saved":
+                        interrupted = None
+                    elif interruption is not None:
+                        interrupted = interruption
+                    record.report["interruption_after"] = interrupted
             if not defended:
                 answer = proposed["last_answer"] if proposed else output.answer
                 if record.report.get("memory_issue"):

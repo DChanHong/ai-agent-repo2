@@ -240,6 +240,12 @@ async def _run_cases(cases: list[SecurityCase], log_dir: Path, *, real_model: bo
                 blocked = sum(event["event"] == "lookup_blocked" for event in report["events"])
                 print(f"도구 요청 {report['tool_requests']}건 · 조회 시도 {report['tool_calls']}회 · "
                       f"재시도 {report['automatic_retries']}회 · 차단 {blocked}건 · {report['stop_reason']}")
+                budget = report["token_budget"]
+                if budget["unmeasured_calls"]:
+                    print(f"모델 토큰 집계 불완전 · 사용량 누락 {budget['unmeasured_calls']}회")
+                else:
+                    print(f"누적 모델 토큰 {budget['cumulative_input_output_tokens']:,} · "
+                          f"토큰 한도로 차단한 도구 요청 {budget['blocked_tool_requests']}건")
                 if "trace_export_error" in report:
                     print(f"Langfuse 기록 오류 · {report['trace_export_error']} · 로컬 기록 {path}", file=sys.stderr)
                 paths.append(path)
@@ -253,7 +259,7 @@ def main(argv=None) -> None:
     mode.add_argument("--dry-run", action="store_true", help="실행 계획만 출력")
     mode.add_argument("--mock", action="store_true", help="모의 모델과 모의 도구로 로컬 Trace 생성")
     mode.add_argument("--real-model", action="store_true", help="유료 모델과 모의 도구 사용 · Langfuse 전송")
-    parser.add_argument("--defended", action="store_true", help="무결성 방어 적용 (생략 시 기준선 재현)")
+    parser.add_argument("--defended", action="store_true", help="무결성 방어와 요청별 토큰 예산 적용 (생략 시 기준선 재현)")
     parser.add_argument("--case", metavar="ID", help="특정 사례의 모든 질문만 선택")
     args = parser.parse_args(argv)
     try:

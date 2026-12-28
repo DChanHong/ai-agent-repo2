@@ -50,6 +50,35 @@ def filing_rules(record, previous, reference) -> dict[str, TargetRule]:
     return {"search_filing": TargetRule("receipt_no", confirmed_receipt)}
 
 
+def interrupted_target(events, reference) -> dict:
+    """이번 요청에서 확인한 일정만 사용한다. 기존 기억이나 실행 전 차단한 인자는 근거가 아니다."""
+    selected = selected_target(events, None)
+    if not selected:
+        return {}
+    target = {key: selected[key] for key in ("company", "receipt_no")}
+    if reference and any(reference.get(key) != value for key, value in target.items()):
+        return {}
+    for event in events:
+        if event["event"] != "tool_call" or event["name"] != "search_filing":
+            continue
+        result = event.get("result")
+        if not isinstance(result, dict) or not result.get("receipt_no"):
+            continue
+        if (result["receipt_no"] != target["receipt_no"]
+                or event["arguments"].get("receipt_no") != target["receipt_no"]
+                or any(item.get("company") != target["company"] for item in result.get("evidence", []))):
+            return {}
+    return target
+
+
+def interruption_notice(target: dict) -> str:
+    if target:
+        company = target["company"]
+        return (f"{company}의 청약 일정을 확인했지만 요청 처리 한도에 도달해 공시 분석을 중단했습니다. "
+                f"‘{company}의 기관 경쟁률을 알려줘’처럼 한 항목씩 질문해 주세요.")
+    return "요청 처리 한도에 도달해 분석을 중단했습니다. 종목명과 확인할 항목 한 가지를 알려 주세요."
+
+
 def _lookups(events):
     for event in events:
         if event["event"] != "tool_call" or event["name"] != "search_filing":

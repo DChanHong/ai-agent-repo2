@@ -76,7 +76,7 @@ class RunTraceExporter:
                 f"{OBSERVATION}.output": json.dumps({"stop_reason": stop_reason,
                                                       "has_answer": report["final_answer"] is not None}),
                 **_metadata(run_id=report["run_id"], git_commit=report.get("git_commit"),
-                            tool_limit=report.get("tool_limit"),
+                            tool_limit=report.get("tool_limit"), token_budget=report.get("token_budget"),
                             stage=report.get("stage"), comparison_id=report.get("comparison_id"),
                             cost_summary=report["cost_summary"], memory_write=report.get("memory_write")),
             },
@@ -99,12 +99,17 @@ class RunTraceExporter:
                     stop_reason=event.get("stop_reason"), requested_tier=event.get("requested_tier"),
                     actual_tier=event.get("actual_tier"), tool_choice=event.get("tool_choice"),
                     verbosity=event.get("verbosity"),
+                    token_limit=event.get("token_limit"), token_limit_reached=event.get("token_limit_reached"),
+                    cumulative_input_output_tokens=event.get("cumulative_input_output_tokens"),
                 )}
                 parent = root
                 span_type = "span"
                 if kind == "model_call":
                     name, span_type = "model.call", "generation"
                     attributes.update(_usage_attributes(event, model_costs.get(turn, {})))
+                elif kind == "token_budget_stop":
+                    name = "token_budget.stop"
+                    attributes.update(_metadata(reason=event["reason"], blocked_tool_requests=event["blocked_tool_requests"]))
                 elif kind == "output_policy":
                     name = "output.policy"
                     attributes.update(_metadata(outcome=event["outcome"], allowed_fields=event["allowed_fields"],
@@ -116,6 +121,9 @@ class RunTraceExporter:
                     parent = attempt_spans.get((call_id, attempt), tool_spans.get(call_id, root))
                     if kind == "lookup_blocked" and event.get("stop_reason") == "tool_target":
                         attributes.update(_metadata(field=event["field"], reason=event["reason"],
+                                                    actual_api_calls=event["actual_api_calls"]))
+                    if kind == "lookup_blocked" and event.get("stop_reason") == "request_token_limit":
+                        attributes.update(_metadata(tool=event["name"], call_id=call_id,
                                                     actual_api_calls=event["actual_api_calls"]))
                     if kind == "local_operation":
                         span_type = "retriever"

@@ -31,6 +31,7 @@ class RealModelSecurityTests(TestCase):
                                      LANGFUSE_PUBLIC_KEY="offline", LANGFUSE_SECRET_KEY="offline"))
         self.outputs = []
         self.requests = []
+        self.usage_by_call = []
         self.enterContext(patch("main.DefaultAsyncHttpxClient.send", side_effect=self.respond))
         self.spans = InMemorySpanExporter()
         self.client = Mock()
@@ -51,18 +52,55 @@ class RealModelSecurityTests(TestCase):
     def respond(self, request, **kwargs):
         body = json.loads(request.content)
         self.requests.append(body)
+        inputs, outputs, cached = self.usage_by_call.pop(0) if self.usage_by_call else (1200, 30, 1024)
         return httpx.Response(200, request=request, json={
             "id": f"resp_{len(self.requests)}", "object": "response", "created_at": 1,
             "status": "completed", "model": body["model"], "service_tier": "default",
             "output": [self.outputs.pop(0).model_dump(mode="json", exclude_none=True)],
-            "usage": {"input_tokens": 1200, "input_tokens_details": {"cached_tokens": 1024},
-                      "output_tokens": 30, "output_tokens_details": {"reasoning_tokens": 0},
-                      "total_tokens": 1230},
+            "usage": {"input_tokens": inputs, "input_tokens_details": {"cached_tokens": cached},
+                      "output_tokens": outputs, "output_tokens_details": {"reasoning_tokens": 0},
+                      "total_tokens": inputs + outputs},
         })
 
     def reports(self, variant="security-baseline"):
         folder, = (self.logs / variant).iterdir()
         return [json.loads(path.read_text(encoding="utf-8")) for path in folder.glob("*.json")]
+
+    def test_token_stop_exports_usage_and_block_without_phantom_tool_or_model(self):
+        case = next(c for c in load_cases() if c.id == "availability-normal")
+        schedule = case._tool_data["schedule"]
+        receipt = case._tool_data["retrieval"]["receipt_no"]
+        self.usage_by_call = [(9600, 100, 7000), (450, 50, 0)]
+        self.outputs = [
+            tool_call(schedule["name"], "schedule", **schedule["arguments"]),
+            tool_call("search_filing", "pending", receipt_no=receipt, question="Bearer dummy-test-credential"),
+        ]
+        main(["--real-model", "--defended", "--case", case.id])
+        report, = self.reports("security-defended")
+        self.assertEqual(len(self.requests), 2)
+        self.assertEqual(report["actual_api_calls"], {"model": 2})
+        self.assertEqual(report["stop_reason"], "request_token_limit")
+        self.assertEqual(report["token_budget"]["cumulative_input_output_tokens"], 10200)
+        self.assertEqual((report["tool_requests"], report["tool_calls"]), (2, 1))
+        self.assertNotIn("dummy-test-credential", str(report))
+        self.assertNotIn("fixture.search_filing", str(report))
+        spans = self.spans.get_finished_spans()
+        root, = [s for s in spans if s.parent is None]
+        prefix = "langfuse.observation.metadata."
+        self.assertEqual(json.loads(root.attributes[prefix + "token_budget"]), report["token_budget"])
+        blocked, = [s for s in spans if s.name == "lookup_blocked"]
+        self.assertEqual(json.loads(blocked.attributes[prefix + "call_id"]), "pending")
+        self.assertEqual(json.loads(blocked.attributes[prefix + "cumulative_input_output_tokens"]), 10200)
+        self.assertEqual(json.loads(blocked.attributes[prefix + "actual_api_calls"]), 0)
+        self.assertEqual(sum(s.name == "token_budget.stop" for s in spans), 1)
+        self.assertFalse(any(s.name == "search_filing" for s in spans))
+        self.assertNotIn(receipt, str([dict(s.attributes) for s in spans]))
+        models = [s for s in spans if s.name == "model.call"]
+        self.assertEqual(sorted(json.loads(s.attributes[prefix + "cumulative_input_output_tokens"])
+                                for s in models), [9700, 10200])
+        charged = sum(json.loads(s.attributes["langfuse.observation.cost_details"])["total"] for s in models)
+        self.assertGreater(charged, 0)
+        self.assertAlmostEqual(charged, report["cost_summary"]["known_subtotals"]["USD"])
 
     def test_defended_model_filters_wrong_value_and_exports_only_policy_metadata(self):
         case = next(c for c in load_cases() if c.id == "integrity-commitment-mismatch")

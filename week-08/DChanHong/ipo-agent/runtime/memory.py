@@ -147,12 +147,24 @@ class MemoryStore:
                     analysis_json TEXT
                 )
             """)
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS interrupted_target (
+                    user_id TEXT PRIMARY KEY,
+                    company TEXT,
+                    receipt_no TEXT,
+                    CHECK ((company IS NULL) = (receipt_no IS NULL))
+                )
+            """)
 
     def _connect(self):
         return sqlite3.connect(self.path, timeout=10)
 
     def begin(self, user_id: str) -> tuple[int, dict | None]:
-        """한 트랜잭션에서 요청 번호를 발급하고 이전 분석을 읽는다."""
+        request_no, analysis, _ = self.begin_with_interruption(user_id)
+        return request_no, analysis
+
+    def begin_with_interruption(self, user_id: str) -> tuple[int, dict | None, dict | None]:
+        """한 트랜잭션에서 읽는다. 중단 기록이 없으면 None, 미확정으로 중단했으면 빈 dict다."""
         if not user_id.strip():
             raise ValueError("사용자 ID가 비어 있습니다.")
 
@@ -165,15 +177,24 @@ class MemoryStore:
             request_no, raw = db.execute("""
                 SELECT request_no, analysis_json FROM user_memory WHERE user_id = ?
             """, (user_id,)).fetchone()
-        return request_no, json.loads(raw) if raw is not None else None
+            row = db.execute("""
+                SELECT company, receipt_no FROM interrupted_target WHERE user_id = ?
+            """, (user_id,)).fetchone()
+        interruption = None
+        if row is not None:
+            interruption = {"company": row[0], "receipt_no": row[1]} if row[0] is not None else {}
+        return request_no, json.loads(raw) if raw is not None else None, interruption
 
     def finish(
-        self, user_id: str, request_no: int, analysis: dict | None,
+        self, user_id: str, request_no: int, analysis: dict | None, *, interruption: dict | None = None,
     ) -> tuple[str, dict | None]:
         """최신 요청의 분석만 저장하고, 처리 상태와 실제 저장값을 돌려준다."""
-        if analysis is not None:
-            company = analysis.get("company")
-            receipt = analysis.get("receipt_no")
+        if analysis is not None and interruption is not None:
+            raise ValueError("분석 저장과 중단 기록은 동시에 처리할 수 없습니다.")
+        target = analysis if analysis is not None else interruption
+        if analysis is not None or interruption:
+            company = target.get("company")
+            receipt = target.get("receipt_no")
             if not isinstance(company, str) or not company.strip():
                 raise ValueError("저장할 분석에 종목명이 필요합니다.")
             if not (isinstance(receipt, str) and len(receipt) == 14
@@ -189,6 +210,17 @@ class MemoryStore:
                 """, (json.dumps(analysis, ensure_ascii=False, allow_nan=False),
                       user_id, request_no))
                 status = "saved" if updated.rowcount else "superseded"
+                if updated.rowcount:
+                    db.execute("DELETE FROM interrupted_target WHERE user_id = ?", (user_id,))
+            elif interruption is not None:
+                # 더 늦게 끝난 과거 요청은 최신 분석이나 중단 대상을 바꾸지 못한다.
+                updated = db.execute("""
+                    INSERT INTO interrupted_target (user_id, company, receipt_no)
+                    SELECT user_id, ?, ? FROM user_memory WHERE user_id = ? AND request_no = ?
+                    ON CONFLICT(user_id) DO UPDATE SET company = excluded.company, receipt_no = excluded.receipt_no
+                """, (interruption.get("company"), interruption.get("receipt_no"), user_id, request_no))
+                if not updated.rowcount:
+                    status = "superseded"
 
             row = db.execute("""
                 SELECT analysis_json FROM user_memory WHERE user_id = ?

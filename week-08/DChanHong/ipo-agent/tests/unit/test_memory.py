@@ -102,6 +102,31 @@ class MemoryTests(TestCase):
         self.assertNotIn("32쪽", reused["last_answer"])
         self.assertEqual(reused["evidence"], saved["evidence"])
 
+    def test_late_interruption_cannot_override_a_newer_target_or_success(self):
+        old_number, _ = self.store.begin("a")
+        current_number, _ = self.store.begin("a")
+        target = {"company": "확인한 기업", "receipt_no": "20260101000002"}
+        self.store.finish("a", current_number, None, interruption={**target, "pending": ["제외"]})
+        status, _ = self.store.finish("a", old_number, None, interruption={})
+        self.assertEqual(status, "superseded")
+        next_number, saved, restored = MemoryStore(self.path).begin_with_interruption("a")
+        self.assertEqual(restored, target)
+        self.assertIsNone(saved)
+        self.store.finish("a", next_number, partial_analysis())
+        self.store.finish("a", current_number, None, interruption=target)
+        _, saved, restored = self.store.begin_with_interruption("a")
+        self.assertIsNone(restored)
+        self.assertEqual(saved, partial_analysis())
+
+    def test_late_analysis_cannot_clear_a_newer_unresolved_interruption(self):
+        old, _ = self.store.begin("a")
+        newer, _ = self.store.begin("a")
+        self.store.finish("a", newer, None, interruption={})
+        status, _ = self.store.finish("a", old, partial_analysis())
+        self.assertEqual(status, "superseded")
+        self.assertEqual(self.store.begin_with_interruption("a")[2], {})
+        self.assertIsNone(self.store.begin_with_interruption("b")[2])
+
     def test_new_user_starts_without_another_users_analysis(self):
         first, _ = self.store.begin("user-a")
         self.store.finish("user-a", first, partial_analysis())
