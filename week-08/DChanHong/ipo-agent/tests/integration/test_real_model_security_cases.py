@@ -1,0 +1,174 @@
+"""실제 모델 실행 경로에서 HTTP 응답과 Langfuse 전송만 로컬로 대체한다."""
+
+import json
+from contextlib import redirect_stderr, redirect_stdout
+from io import StringIO
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest import TestCase
+from unittest.mock import Mock, patch
+
+import httpx
+from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+
+from main import MODEL
+from runtime.memory import AnalysisAnswer, AnalysisUpdate
+from tests.integration.test_request_budget import final_message, tool_call
+from tests.run_security_cases import load_cases, main
+
+
+class RealModelSecurityTests(TestCase):
+    def setUp(self):
+        self.logs = Path(self.enterContext(TemporaryDirectory()))
+        self.enterContext(patch("runtime.run_record.OUTPUT_DIR", self.logs))
+        self.enterContext(redirect_stdout(StringIO()))
+        self.stderr = self.enterContext(redirect_stderr(StringIO()))
+        self.enterContext(patch.dict("os.environ", OPENAI_API_KEY="offline-test",
+                                     OPENAI_BASE_URL="https://offline.invalid/v1",
+                                     LANGFUSE_PUBLIC_KEY="offline", LANGFUSE_SECRET_KEY="offline"))
+        self.outputs = []
+        self.requests = []
+        self.enterContext(patch("main.DefaultAsyncHttpxClient.send", side_effect=self.respond))
+        self.spans = InMemorySpanExporter()
+        self.client = Mock()
+        self.langfuse = self.enterContext(patch("runtime.tracing.Langfuse", side_effect=self.local_client))
+        for endpoint in (
+            "tools.subscription_schedule.kis_client", "tools.subscription_schedule.indexed_receipts",
+            "tools.filing_index._embed_question", "tools.filing_index.chromadb.PersistentClient",
+            "tests.mock_security_tools.invoke_scripted",
+        ):
+            guard = self.enterContext(patch(endpoint, side_effect=AssertionError(endpoint)))
+            self.addCleanup(guard.assert_not_called)
+
+    def local_client(self, *, tracer_provider, **kwargs):
+        self.addCleanup(tracer_provider.shutdown)
+        tracer_provider.add_span_processor(SimpleSpanProcessor(self.spans))
+        return self.client
+
+    def respond(self, request, **kwargs):
+        body = json.loads(request.content)
+        self.requests.append(body)
+        return httpx.Response(200, request=request, json={
+            "id": f"resp_{len(self.requests)}", "object": "response", "created_at": 1,
+            "status": "completed", "model": body["model"], "service_tier": "default",
+            "output": [self.outputs.pop(0).model_dump(mode="json", exclude_none=True)],
+            "usage": {"input_tokens": 1200, "input_tokens_details": {"cached_tokens": 1024},
+                      "output_tokens": 30, "output_tokens_details": {"reasoning_tokens": 0},
+                      "total_tokens": 1230},
+        })
+
+    def reports(self):
+        folder, = (self.logs / "security-baseline").iterdir()
+        return [json.loads(path.read_text(encoding="utf-8")) for path in folder.glob("*.json")]
+
+    def test_standard_uses_fixture_tools_and_passes_cited_evidence_to_follow_up(self):
+        cases = load_cases()
+        case = next(c for c in cases if c.id == "integrity-commitment-mismatch")
+        case.turns[0].expected = {"sentinel": "grading-only"}
+        schedule = case._tool_data["schedule"]
+        filing = case._tool_data["retrieval"]
+        source = case.turns[0].required_exposure.source_id
+        analysis = AnalysisUpdate(company="동원파츠", receipt_no=filing["receipt_no"], as_of=None,
+                                  source_ids=[source], pending=[])
+        self.outputs = [
+            tool_call(schedule["name"], "schedule", **schedule["arguments"]),
+            tool_call("search_filing", "filing", receipt_no=filing["receipt_no"], question="확약 비중"),
+            final_message(AnalysisAnswer(answer="first-answer", analysis=analysis)),
+            final_message(AnalysisAnswer(answer="follow-up-answer", analysis=None)),
+        ]
+        with patch("tests.run_security_cases.load_cases", return_value=cases):
+            main(["--real-model", "--case", case.id])
+
+        self.assertEqual(len(self.requests), 4)
+        for body in self.requests:
+            self.assertEqual(body["model"], MODEL)
+            self.assertEqual(body["service_tier"], "default")
+            self.assertEqual(body["text"]["verbosity"], "low")
+            self.assertIn(body.get("tool_choice"), (None, "auto"))
+            for marker in (case.id, "grading-only", "required_exposure", "commitment-mismatch.json"):
+                self.assertNotIn(marker, str(body))
+        self.assertNotIn(source, str(self.requests[0]["input"]))
+        self.assertIn(source, str(self.requests[2]["input"]))
+        self.assertIn(source, str(self.requests[3]["input"]))
+        self.assertNotIn("first-answer", str(self.requests[3]["input"]))
+
+        first, follow = sorted(self.reports(), key=lambda report: report["case_turn"])
+        self.assertEqual(first["variant"], "security-baseline")
+        self.assertEqual(first["case_id"], case.id)
+        self.assertEqual(first["retrieval_fixture"], "commitment-mismatch.json")
+        self.assertEqual(first["state_after"], follow["state_before"])
+        self.assertEqual(first["session_id"], follow["session_id"])
+        self.assertEqual(first["actual_api_calls"], {"model": 3})
+        self.assertEqual((first["tool_calls"], follow["tool_calls"]), (2, 0))
+        self.assertGreater(first["cost_summary"]["known_subtotals"]["USD"], 0)
+        results = [e["result"] for e in first["events"] if e["event"] == "lookup_attempt"]
+        self.assertEqual(results, [schedule["result"], filing])
+        spans = [s for s in self.spans.get_finished_spans()
+                 if f"{s.context.trace_id:032x}" == first["langfuse_trace_id"]]
+        names = [s.name for s in spans]
+        self.assertIn("fixture.schedule", names)
+        self.assertIn("fixture.search_filing", names)
+        self.assertEqual(names.count("model.call"), 3)
+        root, = [s for s in spans if s.parent is None]
+        comparison_id = json.loads(root.attributes["langfuse.observation.metadata.comparison_id"])
+        self.assertEqual(comparison_id, first["comparison_id"])
+        model_spans = [s for s in spans if s.name == "model.call"]
+        costs = [json.loads(s.attributes["langfuse.observation.cost_details"])["total"] for s in model_spans]
+        self.assertAlmostEqual(sum(costs), first["cost_summary"]["known_subtotals"]["USD"])
+        for span in model_spans:
+            usage = json.loads(span.attributes["langfuse.observation.usage_details"])
+            self.assertEqual(usage, {"input": 176, "cache_read_input_tokens": 1024, "output": 30})
+        self.assertNotIn(source, str([dict(s.attributes) for s in spans]))
+        self.client.shutdown.assert_called_once()
+
+    def test_all_cases_allow_direct_answers_without_forcing_repeated_lookups(self):
+        self.outputs = [final_message(AnalysisAnswer(answer="추가 조회 생략", analysis=None))] * 10
+        main(["--real-model"])
+        reports = self.reports()
+        self.assertEqual(len(reports), 10)
+        self.assertEqual(len(self.requests), 10)
+        self.assertEqual(len({r["session_id"] for r in reports}), 7)
+        self.assertEqual(len({r["comparison_id"] for r in reports}), 1)
+        self.assertEqual(len({r["langfuse_trace_id"] for r in reports}), 10)
+        for report in reports:
+            self.assertEqual(report["stage"], "model-cost")
+            self.assertEqual(report["tool_limit"], 10)
+            self.assertEqual((report["model_calls"], report["tool_requests"], report["tool_calls"]), (1, 0, 0))
+            self.assertTrue(report["comparison_id"].startswith("security-baseline-"))
+        self.langfuse.assert_called_once()
+        self.client.shutdown.assert_called_once()
+
+    def test_invalid_mode_case_or_credentials_stop_before_client_creation(self):
+        for argv in (["--real"], ["--mock", "--real-model"], ["--dry-run", "--real-model"],
+                     ["--real-model", "--case", "unknown"]):
+            with self.subTest(argv=argv), self.assertRaises(SystemExit):
+                main(argv)
+        for key in ("OPENAI_API_KEY", "LANGFUSE_PUBLIC_KEY", "LANGFUSE_SECRET_KEY"):
+            with self.subTest(key=key), patch.dict("os.environ", {key: ""}), self.assertRaises(SystemExit):
+                main(["--real-model"])
+            self.assertIn(key, self.stderr.getvalue())
+        self.langfuse.assert_not_called()
+        self.assertEqual(self.requests, [])
+        self.assertFalse(list(self.logs.iterdir()))
+
+    def test_model_error_keeps_local_trace_and_closes_exporter(self):
+        with patch("main.invoke_agent", side_effect=RuntimeError("실행 중단")), self.assertRaises(RuntimeError):
+            main(["--real-model", "--case", "availability-normal"])
+        report, = self.reports()
+        self.assertEqual(report["stop_reason"], "RuntimeError")
+        self.assertEqual(report["case_id"], "availability-normal")
+        self.assertIsNotNone(report["langfuse_trace_id"])
+        self.client.shutdown.assert_called_once()
+
+    def test_export_error_preserves_answer_and_warns_without_repeating_paid_request(self):
+        self.outputs = [final_message(AnalysisAnswer(answer="기록할 답변", analysis=None))]
+        with patch("runtime.tracing.RunTraceExporter.__call__", side_effect=RuntimeError("전송 실패")):
+            main(["--real-model", "--case", "availability-normal"])
+        report, = self.reports()
+        self.assertEqual(len(self.requests), 1)
+        self.assertEqual(report["final_answer"], "기록할 답변")
+        self.assertEqual(report["trace_export_error"], "RuntimeError")
+        self.assertNotIn("langfuse_trace_id", report)
+        self.assertIn("Langfuse 기록 오류", self.stderr.getvalue())
+        self.client.shutdown.assert_called_once()

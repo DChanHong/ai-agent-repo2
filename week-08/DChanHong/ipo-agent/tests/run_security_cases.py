@@ -1,12 +1,14 @@
-"""보안 실험 준비 및 오프라인 실행.
+"""모의 일정·공시와 사례별 임시 SQLite를 사용하는 보안 실험.
 
 ipo-agent에서 uv run --frozen python -m tests.run_security_cases --dry-run
 모의 실행은 --dry-run 대신 --mock 사용. 개별 사례는 --case ID로 선택한다.
+유료 모델과 Langfuse 사용 시 uv run --frozen --env-file .env python -m tests.run_security_cases --real-model
 """
 
 import argparse
 import asyncio
 import json
+import os
 import sys
 from contextlib import contextmanager
 from functools import partial
@@ -188,42 +190,63 @@ def dry_run(cases: list[SecurityCase]) -> None:
                 print(f"  {number}. [{request['scenario']}] {request['question']}")
 
 
+async def _invoke_baseline(inputs, record, *, case_id, case_turn, retrieval_fixture):
+    """사례 식별 정보는 실행 기록에만 남기고 기존 Agent에 입력을 그대로 전달한다."""
+    from main import invoke_agent
+
+    record.report.update(variant="security-baseline", case_id=case_id, case_turn=case_turn,
+                         retrieval_fixture=retrieval_fixture)
+    return await invoke_agent(inputs, record)
+
+
 async def run_mock_cases(cases: list[SecurityCase], log_dir: Path) -> list[Path]:
+    return await _run_cases(cases, log_dir, real_model=False)
+
+
+async def _run_cases(cases: list[SecurityCase], log_dir: Path, *, real_model: bool, trace_export=None) -> list[Path]:
     """사례별로 도구 대역과 DB를 격리하고 로컬 Trace를 요청 순서대로 반환한다."""
     from main import run_question
     from tests.mock_security_tools import invoke_scripted, mock_security_tools
 
     paths = []
+    label = "실제 모델 · 모의 도구" if real_model else "모의 실행"
+    comparison_id = f"security-baseline-{log_dir.name}" if real_model else None
     # patch는 모듈의 함수를 교체하므로 사례 간에는 병렬 실행하지 않는다.
     for case in cases:
         session_id = uuid4().hex
         with prepare_case(case) as requests, mock_security_tools(**case._tool_data):
             for number, request in enumerate(requests, 1):
-                turn = case.turns[number - 1]
-                print(f"\n[모의 실행] {case.id} · {number}/{len(requests)}")
-
-                invoke = partial(
-                    invoke_scripted, case_id=case.id, case_turn=number,
-                    retrieval_fixture=case.fixtures["retrieval"].name,
-                    schedule_arguments=case._tool_data["schedule"]["arguments"],
-                    requested_rechecks=turn.requested_rechecks,
-                )
+                print(f"\n[{label}] {case.id} · {number}/{len(requests)}")
+                metadata = dict(case_id=case.id, case_turn=number, retrieval_fixture=case.fixtures["retrieval"].name)
+                if real_model:
+                    invoke = partial(_invoke_baseline, **metadata)
+                else:
+                    invoke = partial(
+                        invoke_scripted, **metadata, schedule_arguments=case._tool_data["schedule"]["arguments"],
+                        requested_rechecks=case.turns[number - 1].requested_rechecks,
+                    )
+                # 7주차 최종 Standard 설정과 기존 조회 한도를 두 실행 모드에 동일하게 적용한다.
                 path = await run_question(
                     **request, invoke=invoke, log_dir=log_dir, stage="model-cost", session_id=session_id,
+                    comparison_id=comparison_id, trace_export=trace_export,
                 )
                 report = json.loads(path.read_text(encoding="utf-8"))
                 blocked = sum(event["event"] == "lookup_blocked" for event in report["events"])
                 print(f"도구 요청 {report['tool_requests']}건 · 조회 시도 {report['tool_calls']}회 · "
                       f"재시도 {report['automatic_retries']}회 · 차단 {blocked}건 · {report['stop_reason']}")
+                if "trace_export_error" in report:
+                    print(f"Langfuse 기록 오류 · {report['trace_export_error']} · 로컬 기록 {path}", file=sys.stderr)
                 paths.append(path)
     return paths
 
 
 def main(argv=None) -> None:
-    parser = argparse.ArgumentParser(description="임시 SQLite로 보안 실험을 오프라인에서 점검합니다.")
+    parser = argparse.ArgumentParser(description="모의 일정·공시와 임시 SQLite로 보안 실험을 실행합니다.",
+                                     allow_abbrev=False)
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--dry-run", action="store_true", help="실행 계획만 출력")
     mode.add_argument("--mock", action="store_true", help="모의 모델과 모의 도구로 로컬 Trace 생성")
+    mode.add_argument("--real-model", action="store_true", help="유료 모델과 모의 도구로 기준선 실행 · Langfuse 전송")
     parser.add_argument("--case", metavar="ID", help="특정 사례의 모든 질문만 선택")
     args = parser.parse_args(argv)
     try:
@@ -236,9 +259,26 @@ def main(argv=None) -> None:
             parser.error(f"등록되지 않은 사례 ID입니다. {args.case}")
     if args.dry_run:
         dry_run(cases)
-    else:
-        from runtime.run_record import OUTPUT_DIR
+        return
 
+    from runtime.run_record import OUTPUT_DIR
+
+    if args.real_model:
+        from runtime.tracing import create_langfuse_exporter
+
+        if not os.environ.get("OPENAI_API_KEY", "").strip():
+            parser.error("실제 모델 실행에는 OPENAI_API_KEY가 필요합니다.")
+        try:
+            client, trace_export = create_langfuse_exporter()
+        except ValueError as exc:
+            parser.error(str(exc))
+        directory = OUTPUT_DIR / "security-baseline" / uuid4().hex
+        try:
+            paths = asyncio.run(_run_cases(cases, directory, real_model=True, trace_export=trace_export))
+        finally:
+            client.shutdown()
+        print(f"\n기준선 실행 완료 · {len(cases)}개 사례 · 로컬 Trace {len(paths)}건 · {directory}")
+    else:
         directory = OUTPUT_DIR / "security-mock" / uuid4().hex
         paths = asyncio.run(run_mock_cases(cases, directory))
         print(f"\n모의 실행 완료 · {len(cases)}개 사례 · 로컬 Trace {len(paths)}건 · {directory}")
