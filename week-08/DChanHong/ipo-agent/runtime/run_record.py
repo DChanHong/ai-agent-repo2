@@ -182,10 +182,11 @@ class RunRecord(RunHooks):
         return event
 
     def model_http(self, *, elapsed_seconds, status_code=None, error=None, retry=False,
-                   requested_tier=None, actual_tier=None, verbosity=None):
+                   requested_tier=None, actual_tier=None, tool_choice=None, verbosity=None):
         event = self.add_api_call("model", "inference", elapsed_seconds, status_code, error, retry,
                                   True, self.model)
-        event.update(requested_tier=requested_tier, actual_tier=actual_tier, verbosity=verbosity)
+        event.update(requested_tier=requested_tier, actual_tier=actual_tier,
+                     tool_choice=tool_choice, verbosity=verbosity)
 
     async def on_llm_end(self, context, agent, response):
         event = self.model_calls[-1]
@@ -211,7 +212,7 @@ class RunRecord(RunHooks):
             if api_call["turn"] == event["turn"] and api_call["service"] == "model":
                 actual_tier = api_call.get("actual_tier")
                 event.update(requested_tier=api_call.get("requested_tier"), actual_tier=actual_tier,
-                             verbosity=api_call.get("verbosity"))
+                             tool_choice=api_call.get("tool_choice"), verbosity=api_call.get("verbosity"))
                 api_call["usage"] = usage
                 api_call["cost"] = estimate_cost(service="model", model=self.model,
                                                  service_tier=actual_tier, **usage)

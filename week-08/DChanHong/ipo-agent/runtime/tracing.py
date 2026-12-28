@@ -75,7 +75,8 @@ class RunTraceExporter:
                 f"{OBSERVATION}.input": json.dumps({"scenario": report["scenario"]}),
                 f"{OBSERVATION}.output": json.dumps({"stop_reason": stop_reason,
                                                       "has_answer": report["final_answer"] is not None}),
-                **_metadata(run_id=report["run_id"], tool_limit=report.get("tool_limit"),
+                **_metadata(run_id=report["run_id"], git_commit=report.get("git_commit"),
+                            tool_limit=report.get("tool_limit"),
                             stage=report.get("stage"), comparison_id=report.get("comparison_id"),
                             cost_summary=report["cost_summary"], memory_write=report.get("memory_write")),
             },
@@ -96,7 +97,8 @@ class RunTraceExporter:
                     turn=turn, status=status, status_code=event.get("status_code"), retry=event.get("retry"),
                     retry_after_seconds=event.get("retry_after_seconds"), request_attempt=attempt,
                     stop_reason=event.get("stop_reason"), requested_tier=event.get("requested_tier"),
-                    actual_tier=event.get("actual_tier"), verbosity=event.get("verbosity"),
+                    actual_tier=event.get("actual_tier"), tool_choice=event.get("tool_choice"),
+                    verbosity=event.get("verbosity"),
                 )}
                 parent = root
                 span_type = "span"

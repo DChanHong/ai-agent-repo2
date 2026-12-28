@@ -62,8 +62,12 @@ class RecordedModelClient(DefaultAsyncHttpxClient):
         start = perf_counter()
         retry = int(request.headers.get("x-stainless-retry-count", "0")) > 0
         body = json.loads(request.content or b"{}")
-        request_settings = {"requested_tier": body.get("service_tier", "auto"),
-                            "verbosity": (body.get("text") or {}).get("verbosity")}
+        choice = body.get("tool_choice", "omitted")
+        request_settings = {
+            "requested_tier": body.get("service_tier", "auto"),
+            "tool_choice": choice if isinstance(choice, str) else (choice or {}).get("type"),
+            "verbosity": (body.get("text") or {}).get("verbosity"),
+        }
         actual_tier = None
         try:
             response = await super().send(request, **kwargs)
