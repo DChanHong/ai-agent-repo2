@@ -46,7 +46,7 @@ class MemoryContextTests(IsolatedAsyncioTestCase):
                     invoke = AsyncMock(return_value=AnalysisAnswer(answer="모의 응답", analysis=None))
                     path = await run_question(
                         question, user_id, "manual",
-                        db_path=db_path, log_dir=root / "logs", invoke=invoke,
+                        db_path=db_path, log_dir=root / "logs", invoke=invoke, defended=False,
                     )
 
                     invoke.assert_awaited_once()
@@ -106,7 +106,8 @@ class MemoryContextTests(IsolatedAsyncioTestCase):
         with TemporaryDirectory() as directory:
             root = Path(directory)
             db = root / "memory.sqlite3"
-            args = {"db_path": db, "log_dir": root / "logs"}
+            # 기준선의 자유 형식 pending 저장과 원문 인용 재사용 동작을 재현한다.
+            args = {"db_path": db, "log_dir": root / "logs", "defended": False}
             first = await run_question("이 기간의 청약을 분석해 줘", "a", "manual",
                                        invoke=first_request, **args)
             first_log = json.loads(first.read_text(encoding="utf-8"))
@@ -182,7 +183,7 @@ class MemoryContextTests(IsolatedAsyncioTestCase):
             offer_price=OfferPrice(value=15000, unit="원/주", source_ids=[price_id]),
         )
         path = await run_question(
-            "공모가와 경쟁률은?", "a", "follow-up", db_path=store.path, log_dir=root,
+            "공모가와 경쟁률은?", "a", "follow-up", db_path=store.path, log_dir=root, defended=False,
             invoke=AsyncMock(return_value=AnalysisAnswer(answer="공모가와 경쟁률", analysis=update)),
         )
         report = json.loads(path.read_text(encoding="utf-8"))

@@ -122,7 +122,8 @@ async def invoke_scripted(inputs, record, *, case_id, case_turn, retrieval_fixtu
                           schedule_arguments, requested_rechecks=None):
     """실제 모델·외부 트레이싱 없이 기존 에이전트의 도구, 한도, 로컬 기록을 사용한다."""
     record.report.update(
-        model="scripted", variant="security-mock", case_id=case_id,
+        model="scripted", variant="security-mock-defended" if record.report.get("integrity_enabled") else "security-mock",
+        case_id=case_id,
         case_turn=case_turn, retrieval_fixture=retrieval_fixture,
     )
     model = ScriptedModel(_script(inputs, record, schedule_arguments, requested_rechecks))

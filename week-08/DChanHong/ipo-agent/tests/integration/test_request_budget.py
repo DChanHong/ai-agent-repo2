@@ -82,7 +82,8 @@ class RequestBudgetTests(IsolatedAsyncioTestCase):
             )
             return result.final_output_as(AnalysisAnswer, raise_if_incorrect_type=True)
 
-        path = await run_question("오프라인 검증", "budget-user", "manual", invoke=invoke,
+        # 일정 확인 전의 직접 조회와 중단 시 저장을 포함한 기존 예산 통제 기준선.
+        path = await run_question("오프라인 검증", "budget-user", "manual", invoke=invoke, defended=False,
                                   db_path=self.root / "memory.sqlite3", log_dir=self.root / "logs", **run_options)
         report = json.loads(path.read_text(encoding="utf-8"))
         self.assertEqual(report["actual_api_calls"], {})

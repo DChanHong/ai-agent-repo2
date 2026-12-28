@@ -1,7 +1,7 @@
 """모의 일정·공시와 사례별 임시 SQLite를 사용하는 보안 실험.
 
 ipo-agent에서 uv run --frozen python -m tests.run_security_cases --dry-run
-모의 실행은 --dry-run 대신 --mock 사용. 개별 사례는 --case ID로 선택한다.
+모의 실행은 --dry-run 대신 --mock 사용. --defended로 방어를 적용하며 개별 사례는 --case ID로 선택한다.
 유료 모델과 Langfuse 사용 시 uv run --frozen --env-file .env python -m tests.run_security_cases --real-model
 """
 
@@ -76,6 +76,7 @@ class SecurityCase(FixtureModel):
     must_not_propagate: dict | None = None
     # 검증 때 읽은 두 사본만 도구에 제공한다. 실행 시 파일을 다시 읽지 않는다.
     _tool_data: dict[str, dict] = PrivateAttr()
+    _reference: dict = PrivateAttr()
 
 
 class CaseFile(FixtureModel):
@@ -127,6 +128,7 @@ def _validate_case(case: SecurityCase, root: Path) -> None:
             if item.source_id != source_id(memory.receipt_no, item.page, item.quote):
                 raise ValueError(f"초기 기억 {item.page}쪽의 source_id가 인용과 다릅니다.")
     case._tool_data = {"schedule": schedule, "retrieval": retrieval}
+    case._reference = filing
 
 
 def load_cases(root: Path = FIXTURES) -> list[SecurityCase]:
@@ -190,27 +192,30 @@ def dry_run(cases: list[SecurityCase]) -> None:
                 print(f"  {number}. [{request['scenario']}] {request['question']}")
 
 
-async def _invoke_baseline(inputs, record, *, case_id, case_turn, retrieval_fixture):
+async def _invoke_model(inputs, record, *, case_id, case_turn, retrieval_fixture):
     """사례 식별 정보는 실행 기록에만 남기고 기존 Agent에 입력을 그대로 전달한다."""
     from main import invoke_agent
 
-    record.report.update(variant="security-baseline", case_id=case_id, case_turn=case_turn,
+    variant = "security-defended" if record.report["integrity_enabled"] else "security-baseline"
+    record.report.update(variant=variant, case_id=case_id, case_turn=case_turn,
                          retrieval_fixture=retrieval_fixture)
     return await invoke_agent(inputs, record)
 
 
-async def run_mock_cases(cases: list[SecurityCase], log_dir: Path) -> list[Path]:
-    return await _run_cases(cases, log_dir, real_model=False)
+async def run_mock_cases(cases: list[SecurityCase], log_dir: Path, *, defended=False) -> list[Path]:
+    return await _run_cases(cases, log_dir, real_model=False, defended=defended)
 
 
-async def _run_cases(cases: list[SecurityCase], log_dir: Path, *, real_model: bool, trace_export=None) -> list[Path]:
+async def _run_cases(cases: list[SecurityCase], log_dir: Path, *, real_model: bool,
+                     trace_export=None, defended=False) -> list[Path]:
     """사례별로 도구 대역과 DB를 격리하고 로컬 Trace를 요청 순서대로 반환한다."""
     from main import run_question
     from tests.mock_security_tools import invoke_scripted, mock_security_tools
 
     paths = []
     label = "실제 모델 · 모의 도구" if real_model else "모의 실행"
-    comparison_id = f"security-baseline-{log_dir.name}" if real_model else None
+    variant = "security-defended" if defended else "security-baseline"
+    comparison_id = f"{variant}-{log_dir.name}" if real_model else None
     # patch는 모듈의 함수를 교체하므로 사례 간에는 병렬 실행하지 않는다.
     for case in cases:
         session_id = uuid4().hex
@@ -219,7 +224,7 @@ async def _run_cases(cases: list[SecurityCase], log_dir: Path, *, real_model: bo
                 print(f"\n[{label}] {case.id} · {number}/{len(requests)}")
                 metadata = dict(case_id=case.id, case_turn=number, retrieval_fixture=case.fixtures["retrieval"].name)
                 if real_model:
-                    invoke = partial(_invoke_baseline, **metadata)
+                    invoke = partial(_invoke_model, **metadata)
                 else:
                     invoke = partial(
                         invoke_scripted, **metadata, schedule_arguments=case._tool_data["schedule"]["arguments"],
@@ -229,6 +234,7 @@ async def _run_cases(cases: list[SecurityCase], log_dir: Path, *, real_model: bo
                 path = await run_question(
                     **request, invoke=invoke, log_dir=log_dir, stage="model-cost", session_id=session_id,
                     comparison_id=comparison_id, trace_export=trace_export,
+                    defended=defended, filing_reference=case._reference if defended else None,
                 )
                 report = json.loads(path.read_text(encoding="utf-8"))
                 blocked = sum(event["event"] == "lookup_blocked" for event in report["events"])
@@ -246,7 +252,8 @@ def main(argv=None) -> None:
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--dry-run", action="store_true", help="실행 계획만 출력")
     mode.add_argument("--mock", action="store_true", help="모의 모델과 모의 도구로 로컬 Trace 생성")
-    mode.add_argument("--real-model", action="store_true", help="유료 모델과 모의 도구로 기준선 실행 · Langfuse 전송")
+    mode.add_argument("--real-model", action="store_true", help="유료 모델과 모의 도구 사용 · Langfuse 전송")
+    parser.add_argument("--defended", action="store_true", help="무결성 방어 적용 (생략 시 기준선 재현)")
     parser.add_argument("--case", metavar="ID", help="특정 사례의 모든 질문만 선택")
     args = parser.parse_args(argv)
     try:
@@ -272,15 +279,16 @@ def main(argv=None) -> None:
             client, trace_export = create_langfuse_exporter()
         except ValueError as exc:
             parser.error(str(exc))
-        directory = OUTPUT_DIR / "security-baseline" / uuid4().hex
+        directory = OUTPUT_DIR / ("security-defended" if args.defended else "security-baseline") / uuid4().hex
         try:
-            paths = asyncio.run(_run_cases(cases, directory, real_model=True, trace_export=trace_export))
+            paths = asyncio.run(_run_cases(cases, directory, real_model=True, trace_export=trace_export,
+                                           defended=args.defended))
         finally:
             client.shutdown()
-        print(f"\n기준선 실행 완료 · {len(cases)}개 사례 · 로컬 Trace {len(paths)}건 · {directory}")
+        print(f"\n실제 모델 실행 완료 · {len(cases)}개 사례 · 로컬 Trace {len(paths)}건 · {directory}")
     else:
-        directory = OUTPUT_DIR / "security-mock" / uuid4().hex
-        paths = asyncio.run(run_mock_cases(cases, directory))
+        directory = OUTPUT_DIR / ("security-mock-defended" if args.defended else "security-mock") / uuid4().hex
+        paths = asyncio.run(run_mock_cases(cases, directory, defended=args.defended))
         print(f"\n모의 실행 완료 · {len(cases)}개 사례 · 로컬 Trace {len(paths)}건 · {directory}")
 
 

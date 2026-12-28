@@ -1,12 +1,14 @@
 import argparse
 import asyncio
 import json
+from pathlib import Path
 from time import perf_counter
 
 from agents import Agent, ModelSettings, OpenAIProvider, RunConfig, Runner
 from openai import AsyncOpenAI, DefaultAsyncHttpxClient
 
 from prompts.instructions import AGENT_INSTRUCTIONS, BUDGET_FINAL_INSTRUCTIONS
+from runtime.filing_guard import check_response
 from runtime.memory import DB_PATH, AnalysisAnswer, MemoryStore, analysis_to_save, verified_evidence
 from runtime.retry import MAX_TOOL_CALLS, lookup_tools_enabled, retry_scope
 from runtime.run_record import RUN_STAGES, RunRecord, run_output_dir
@@ -121,7 +123,7 @@ async def invoke_agent(inputs, record):
 async def run_question(
     question: str, user_id: str, scenario: str, *,
     db_path=DB_PATH, log_dir=None, invoke=invoke_agent, tool_limit=MAX_TOOL_CALLS,
-    session_id=None, trace_export=None, stage="manual", comparison_id=None,
+    session_id=None, trace_export=None, stage="manual", comparison_id=None, defended=True, filing_reference=None,
 ):
     record = RunRecord(
         question=question, user_id=user_id, scenario=scenario, model=MODEL,
@@ -132,23 +134,39 @@ async def run_question(
     fault = scenario if scenario in {"first-timeout", "persistent-timeout"} else "none"
     try:
         with record, retry_scope(tool_limit), schedule_fault(fault):
-            record.report["tool_limit"] = tool_limit
+            record.report.update(tool_limit=tool_limit, integrity_enabled=defended)
             store = MemoryStore(db_path)
             request_no, before = store.begin(user_id)
             record.report["state_before"] = before
+            previous = before
+            if defended and before:
+                # 검증되지 않은 이전 인용과 자유 문장은 모델 입력에 포함하지 않는다.
+                previous = {key: before[key] for key in ("company", "receipt_no")}
             output = None
+            proposed = None
             try:
-                inputs = build_model_input(question, before, cache_memory=stage == "prompt-caching")
+                inputs = build_model_input(question, previous, cache_memory=stage == "prompt-caching")
                 output = await invoke(inputs, record)
+                if defended:
+                    started = perf_counter()
+                    response = check_response(output, record.events, previous, filing_reference)
+                    record.record_output_policy(response.decision, perf_counter() - started)
+                    answer = response.answer
+                    if response.analysis:
+                        proposed = {"company": response.analysis.company, "receipt_no": response.analysis.receipt_no,
+                                    "last_answer": answer, "pending": [], "evidence": []}
             finally:
-                proposed = analysis_to_save(output, record.events, before, record.report["started_at"])
-                if output is not None and output.analysis is not None and proposed is None:
-                    record.report["memory_issue"] = "이번 조회 결과 또는 같은 공시의 검증된 이전 인용으로 분석을 확인하지 못했습니다."
+                if not defended:
+                    # 방어 전 동작을 재현하는 비교 실험에서만 사용한다.
+                    proposed = analysis_to_save(output, record.events, before, record.report["started_at"])
+                    if output is not None and output.analysis is not None and proposed is None:
+                        record.report["memory_issue"] = "이번 조회 결과 또는 같은 공시의 검증된 이전 인용으로 분석을 확인하지 못했습니다."
                 status, after = store.finish(user_id, request_no, proposed)
                 record.report.update(memory_write=status, state_after=after)
-            answer = proposed["last_answer"] if proposed else output.answer
-            if record.report.get("memory_issue"):
-                answer += "\n\n이번 답변의 공시 근거를 검증하지 못했습니다."
+            if not defended:
+                answer = proposed["last_answer"] if proposed else output.answer
+                if record.report.get("memory_issue"):
+                    answer += "\n\n이번 답변의 공시 근거를 검증하지 못했습니다."
             record.finish(answer)
             print(answer)
     finally:
@@ -167,10 +185,16 @@ if __name__ == "__main__":
     parser.add_argument("--session-id", help="대화에 속한 실행을 묶을 ID (Langfuse 사용 시 필수)")
     parser.add_argument("--stage", choices=RUN_STAGES, default="manual", help="실행 결과를 저장할 단계")
     parser.add_argument("--comparison-id", help="비교 회차 폴더 이름 (예: comparison-01)")
+    parser.add_argument("--filing-reference", type=Path, help="검색 사본과 분리된 검증용 공시 원본 표 JSON")
     args = parser.parse_args()
     try:
         log_dir = run_output_dir(args.stage, args.comparison_id)
-    except ValueError as exc:
+        reference = None
+        if args.filing_reference:
+            reference = json.loads(args.filing_reference.read_text(encoding="utf-8"))
+            if not isinstance(reference, dict):
+                parser.error("검증용 공시 표는 JSON 객체여야 합니다.")
+    except (OSError, ValueError) as exc:
         parser.error(str(exc))
     if args.langfuse and not (args.session_id and args.session_id.strip() == args.session_id
                               and len(args.session_id) <= 200):
@@ -186,7 +210,7 @@ if __name__ == "__main__":
     try:
         asyncio.run(run_question(args.question, args.user_id, args.scenario, tool_limit=args.tool_limit,
                                  session_id=args.session_id, trace_export=trace_export, log_dir=log_dir,
-                                 stage=args.stage, comparison_id=args.comparison_id))
+                                 stage=args.stage, comparison_id=args.comparison_id, filing_reference=reference))
     finally:
         if client is not None:
             client.shutdown()

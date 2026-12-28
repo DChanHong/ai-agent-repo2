@@ -10,6 +10,7 @@ import subprocess
 from collections import Counter
 from contextlib import contextmanager
 from contextvars import ContextVar
+from dataclasses import asdict
 from datetime import datetime, timedelta
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -29,6 +30,7 @@ RUN_STAGES = ("manual", "smoke", *COMPARISON_STAGES)
 SOURCE_FILES = (
     "main.py", "prompts/__init__.py", "prompts/instructions.py",
     "runtime/__init__.py", "runtime/run_record.py", "runtime/call_cost.py", "runtime/filing_analysis.py",
+    "runtime/filing_validation.py", "runtime/output_policy.py", "runtime/filing_response.py", "runtime/filing_guard.py",
     "runtime/memory.py", "runtime/retry.py", "runtime/tracing.py",
     "tools/__init__.py", "tools/kis.py", "tools/subscription_schedule.py", "tools/filing_index.py",
     ".python-version", "pyproject.toml", "uv.lock",
@@ -156,6 +158,15 @@ class RunRecord(RunHooks):
     def finish(self, final_answer):
         self.report["final_answer"] = _public(final_answer)
         self.report["stop_reason"] = "final_answer"
+
+    def record_output_policy(self, decision, elapsed_seconds):
+        self.events.append({
+            "event": "output_policy", "turn": len(self.model_calls), "status": "completed",
+            "started_at": (_now() - timedelta(seconds=elapsed_seconds)).isoformat(),
+            "elapsed_seconds": round(elapsed_seconds, 6),
+            "outcome": decision.outcome, "allowed_fields": list(decision.allowed_fields),
+            "can_save": decision.can_save, "issues": [asdict(issue) for issue in decision.issues],
+        })
 
     async def on_llm_start(self, context, agent, system_prompt, input_items):
         self.model_started = perf_counter()

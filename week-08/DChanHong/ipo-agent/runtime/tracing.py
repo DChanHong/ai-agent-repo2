@@ -105,6 +105,10 @@ class RunTraceExporter:
                 if kind == "model_call":
                     name, span_type = "model.call", "generation"
                     attributes.update(_usage_attributes(event, model_costs.get(turn, {})))
+                elif kind == "output_policy":
+                    name = "output.policy"
+                    attributes.update(_metadata(outcome=event["outcome"], allowed_fields=event["allowed_fields"],
+                                                can_save=event["can_save"], issues=event["issues"]))
                 elif kind == "tool_call":
                     name, span_type = event["name"], "tool"
                 elif kind in ("lookup_attempt", "lookup_blocked", "local_operation"):

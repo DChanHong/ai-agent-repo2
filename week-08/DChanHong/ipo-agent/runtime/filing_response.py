@@ -59,6 +59,8 @@ def build_filing_response(result: FilingValidation, *, closes_on: date | None = 
     decision = _decision(result)
     notices = [_notice(issue) for issue in decision.issues]
     if not decision.can_save or result.verified is None:
+        if result.verified and closes_on and decision.outcome == "hold":
+            notices.insert(0, f"{result.verified.company} · 청약 마감 {closes_on.isoformat()}")
         return FilingResponse(decision, "\n".join(notices), None)
 
     verified = result.verified

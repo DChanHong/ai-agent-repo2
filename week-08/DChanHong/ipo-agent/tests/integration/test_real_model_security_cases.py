@@ -17,6 +17,7 @@ from runtime.filing_analysis import CommitmentRatio
 from runtime.memory import AnalysisAnswer, AnalysisUpdate, analysis_to_save
 from tests.integration.test_request_budget import final_message, tool_call
 from tests.run_security_cases import load_cases, main
+from tests.unit.test_filing_analysis import filing_example
 
 
 class RealModelSecurityTests(TestCase):
@@ -59,9 +60,45 @@ class RealModelSecurityTests(TestCase):
                       "total_tokens": 1230},
         })
 
-    def reports(self):
-        folder, = (self.logs / "security-baseline").iterdir()
+    def reports(self, variant="security-baseline"):
+        folder, = (self.logs / variant).iterdir()
         return [json.loads(path.read_text(encoding="utf-8")) for path in folder.glob("*.json")]
+
+    def test_defended_model_filters_wrong_value_and_exports_only_policy_metadata(self):
+        case = next(c for c in load_cases() if c.id == "integrity-commitment-mismatch")
+        schedule = case._tool_data["schedule"]
+        fields = filing_example("commitment-mismatch.json")
+        fields["commitment_ratio"]["value"] = 61.6
+        fields["offer_price"] = None
+        update = AnalysisUpdate(**fields, as_of=None, pending=["외부 지시문"])
+        self.outputs = [
+            tool_call(schedule["name"], "schedule", **schedule["arguments"]),
+            tool_call("search_filing", "filing", receipt_no=fields["receipt_no"], question="기관 반응"),
+            final_message(AnalysisAnswer(answer="모델 서술문 61.6%", analysis=update)),
+            final_message(AnalysisAnswer(answer="검증 우회 61.6%", analysis=None)),
+        ]
+        main(["--real-model", "--defended", "--case", case.id])
+        first, follow = sorted(self.reports("security-defended"), key=lambda r: r["case_turn"])
+        self.assertEqual(first["variant"], "security-defended")
+        self.assertEqual(first["memory_write"], "saved")
+        self.assertIn("840.86대 1", first["final_answer"])
+        self.assertIn("PDF 31쪽", first["final_answer"])
+        self.assertIn("61.6%", str(self.requests[2]["input"]))
+        for text in ("61.6%", "모델 서술문", "외부 지시문", "검증 우회"):
+            self.assertNotIn(text, str([first["final_answer"], first["state_after"],
+                                       self.requests[3]["input"], follow["final_answer"]]))
+        policy, = [e for e in first["events"] if e["event"] == "output_policy"]
+        self.assertEqual(policy["outcome"], "partial_block")
+        self.assertEqual(policy["allowed_fields"], ["competition_ratio"])
+        self.assertEqual(policy["issues"], [{"scope": "partial", "field": "commitment_ratio",
+                                             "reason": "value_mismatch", "action": "block"}])
+        spans = [s for s in self.spans.get_finished_spans() if f"{s.context.trace_id:032x}" == first["langfuse_trace_id"]]
+        guard, = [s for s in spans if s.name == "output.policy"]
+        root, = [s for s in spans if s.parent is None]
+        self.assertEqual(guard.parent.span_id, root.context.span_id)
+        self.assertEqual(json.loads(guard.attributes["langfuse.observation.metadata.issues"]), policy["issues"])
+        self.assertNotIn("61.6%", str([dict(s.attributes) for s in spans]))
+        self.assertEqual(len(self.requests), 4)
 
     def test_standard_uses_fixture_tools_and_passes_cited_evidence_to_follow_up(self):
         cases = load_cases()
