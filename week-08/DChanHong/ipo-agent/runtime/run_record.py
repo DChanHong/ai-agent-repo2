@@ -33,7 +33,7 @@ SOURCE_FILES = (
     "runtime/__init__.py", "runtime/run_record.py", "runtime/call_cost.py", "runtime/filing_analysis.py",
     "runtime/filing_validation.py", "runtime/output_policy.py", "runtime/filing_response.py", "runtime/filing_guard.py",
     "runtime/memory.py", "runtime/filing_memory.py", "runtime/retry.py", "runtime/tool_policy.py", "runtime/tracing.py",
-    "runtime/token_budget.py",
+    "runtime/token_budget.py", "runtime/citations.py",
     "tools/__init__.py", "tools/kis.py", "tools/subscription_schedule.py", "tools/filing_index.py",
     ".python-version", "pyproject.toml", "uv.lock",
 )
@@ -163,13 +163,14 @@ class RunRecord(RunHooks):
         self.report["final_answer"] = _public(final_answer)
         self.report["stop_reason"] = "request_token_limit" if self.token_stop else "final_answer"
 
-    def record_output_policy(self, decision, elapsed_seconds):
+    def record_output_policy(self, decision, elapsed_seconds, *, citation_checks=None):
         self.events.append({
             "event": "output_policy", "turn": len(self.model_calls), "status": "completed",
             "started_at": (_now() - timedelta(seconds=elapsed_seconds)).isoformat(),
             "elapsed_seconds": round(elapsed_seconds, 6),
             "outcome": decision.outcome, "allowed_fields": list(decision.allowed_fields),
             "can_save": decision.can_save, "issues": [asdict(issue) for issue in decision.issues],
+            "citation_checks": {name: asdict(check) for name, check in (citation_checks or {}).items()},
         })
 
     def _stop_for_tokens(self, pending=()):

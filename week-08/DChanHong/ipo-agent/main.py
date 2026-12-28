@@ -159,8 +159,11 @@ async def run_question(
                     output = await invoke(inputs, record)
                 if defended:
                     started = perf_counter()
-                    response = check_response(output, record.events, previous, filing_reference)
-                    record.record_output_policy(response.decision, perf_counter() - started)
+                    citation_checks = {}
+                    response = check_response(output, record.events, previous, filing_reference,
+                                              citation_checks=citation_checks)
+                    record.record_output_policy(response.decision, perf_counter() - started,
+                                                citation_checks=citation_checks)
                     answer = response.answer
                     proposed = memory_for_response(response, previous, record.report["started_at"])
             except TokenBudgetExceeded:

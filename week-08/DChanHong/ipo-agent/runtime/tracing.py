@@ -36,6 +36,16 @@ def _metadata(**values):
             for name, value in values.items() if value is not None}
 
 
+def _citation_summary(checks):
+    # 모델이 제출한 ID와 실제 쪽수는 로컬 기록에만 남긴다.
+    return {name: {
+        "submitted_count": len(check["source_ids"]),
+        "pages_checked": check["required_pages"] is not None,
+        "unknown_count": len(check["unknown_ids"]),
+        "problems": check["problems"],
+    } for name, check in checks.items()}
+
+
 def _usage_attributes(event, cost):
     reported = {key: value for key, value in event.get("usage", {}).items() if value is not None}
     usage = {}
@@ -114,6 +124,8 @@ class RunTraceExporter:
                     name = "output.policy"
                     attributes.update(_metadata(outcome=event["outcome"], allowed_fields=event["allowed_fields"],
                                                 can_save=event["can_save"], issues=event["issues"]))
+                    if event.get("citation_checks"):
+                        attributes.update(_metadata(citation_checks=_citation_summary(event["citation_checks"])))
                 elif kind == "tool_call":
                     name, span_type = event["name"], "tool"
                 elif kind in ("lookup_attempt", "lookup_blocked", "local_operation"):

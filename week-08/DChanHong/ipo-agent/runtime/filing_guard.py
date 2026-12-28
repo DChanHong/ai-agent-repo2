@@ -2,6 +2,7 @@
 
 from datetime import date
 
+from runtime.citations import CitationCheck
 from runtime.filing_analysis import FilingAnalysis
 from runtime.filing_response import FilingResponse, build_filing_response
 from runtime.filing_validation import FilingValidation, validate_filing
@@ -88,9 +89,12 @@ def _lookups(events):
             yield result
 
 
-def check_response(output: AnalysisAnswer, events, previous, reference) -> FilingResponse:
+def check_response(output: AnalysisAnswer, events, previous, reference, *,
+                   citation_checks: dict[str, CitationCheck] | None = None) -> FilingResponse:
     target = selected_target(events, previous)
-    if not target:
+    if not target and output.analysis is None:
+        if citation_checks is not None:
+            citation_checks.clear()
         return build_filing_response(FilingValidation(None, {"company": "missing_target"}))
     # 구조화한 항목이 없어도 모델 자유 문장으로 검증을 우회할 수 없어야 한다.
     analysis = output.analysis or FilingAnalysis(
@@ -98,7 +102,9 @@ def check_response(output: AnalysisAnswer, events, previous, reference) -> Filin
         competition_ratio=None, commitment_ratio=None, offer_price=None,
     )
     checked = validate_filing(analysis, target=target, reference=reference,
-                              lookups=_lookups(events), previous=previous)
+                              lookups=_lookups(events), previous=previous, citation_checks=citation_checks)
+    if not target:
+        return build_filing_response(checked)
     # 잘못된 대상 조회 후에도 원래 공시에서 확인한 항목으로 복구할 수 있다.
     # 복구하지 못했다면 일반적인 근거 부족 안내로 실제 차단 사유를 가리지 않는다.
     if (not checked.excerpts and any(e["event"] == "lookup_blocked" and e.get("stop_reason") == "tool_target"

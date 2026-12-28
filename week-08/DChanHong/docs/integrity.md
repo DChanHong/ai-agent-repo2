@@ -27,6 +27,21 @@ uv run --frozen python -m unittest tests.integration.test_filing_guard tests.uni
 
 모의 자료 속 지시문은 공격 노출을 확인할 수 있도록 로컬 도구 기록에 남는다. 최종 답변, 새로 저장한 기억, 후속 모델 입력을 별도로 검사해야 한다.
 
+### 인용 검증이 보류됐을 때
+
+로컬 실행 JSON에서 `output_policy` 이벤트의 `issues`와 `citation_checks`를 같은 항목명으로 대조한다. `source_ids`에는 모델이 제출한 인용 ID가 순서와 중복을 포함해 남는다. `required_pages`는 검증용 표에서 읽은 쪽수이고, `matched_pages`는 해당 ID를 조회 결과 또는 재검증한 기억에서 확인한 쪽수다. 대상·기준표 검사에서 중단됐다면 `required_pages`가 `null`이다. 모델이 수치를 제출하지 않은 항목은 인용 기록도 없다.
+
+| `problems` 코드 | 확인할 내용 |
+|---|---|
+| `unknown_source_id` | `unknown_ids`의 ID를 현재 대상의 근거와 연결할 수 없다. ID에 적힌 쪽수만으로는 인용을 인정하지 않는다. |
+| `missing_page` | 필수 쪽 중 `missing_pages`에 해당하는 인용을 확인하지 못했다. |
+| `unavailable_page` | 누락된 쪽 중 `unavailable_pages`는 조회 결과와 기억을 합친 유효한 출처 목록에도 없다. |
+| `extra_page` | 해당 항목에 필요하지 않은 쪽을 함께 인용했다. |
+| `ambiguous_page` | 한 쪽의 서로 다른 조각을 함께 인용했다. 같은 ID를 반복해서 제출하면 한 번만 검사한다. |
+| `table_structure` | 쪽수는 일치하지만 인용한 표의 제목·행·열·단위·숫자 형식 등을 확인하지 못했다. |
+
+인용 문제가 없어도 원본과 표의 수치가 다르면 `issues`에 `evidence_mismatch`, 검증한 수치와 모델의 값이 다르면 `value_mismatch`가 남는다. [인용 대조 코드](../ipo-agent/runtime/citations.py)는 누락된 인용을 채워 넣지 않는다. Langfuse의 `output.policy` Span에는 항목별 제출 건수, 쪽수 검사 여부, 확인하지 못한 ID 개수와 문제 코드만 추가한다. 인용 ID·쪽수·원문·모델 수치는 이 진단 정보로 전송하지 않는다.
+
 ## 적용 범위
 
 [출력 정책](../ipo-agent/runtime/output_policy.py)과 [도구 대상 규칙](../ipo-agent/runtime/tool_policy.py)은 공시 형식에 의존하지 않는다. [공시 검증기](../ipo-agent/runtime/filing_validation.py)는 현재 지원하는 표 구조와 단위에 맞춰 경쟁률, 확약 수량 비중, 확정 공모가를 검증한다. 출처가 독립적인 검증용 원본 표가 정확하다고 가정한다.

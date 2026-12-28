@@ -150,15 +150,64 @@ class FilingValidationTests(TestCase):
             with self.subTest(page=page, pattern=pattern):
                 self.load_filing("normal.json")
                 self.change_page(page, pattern, "누락")
-                self.assertEqual(self.validate().issues, {field: "insufficient_evidence"})
+                checks = {}
+                self.assertEqual(self.validate(citation_checks=checks).issues, {field: "insufficient_evidence"})
+                self.assertEqual(checks[field].problems, ["table_structure"])
 
     def test_citation_requires_all_relevant_pages_and_no_unrelated_sources(self):
         self.analysis.commitment_ratio.source_ids = [self.pages[33]["source_id"]]
         self.analysis.offer_price.source_ids = [self.pages[32]["source_id"]]
         self.analysis.competition_ratio.source_ids.append("p31-000000000000")
-        result = self.validate()
+        checks = {}
+        result = self.validate(citation_checks=checks)
         self.assertEqual(result.issues, {key: "insufficient_evidence" for key in
                                         ("offer_price", "competition_ratio", "commitment_ratio")})
+        self.assertEqual(checks["commitment_ratio"].missing_pages, [32])
+        self.assertEqual(checks["commitment_ratio"].unavailable_pages, [])
+        self.assertEqual(checks["offer_price"].missing_pages, [30])
+        self.assertEqual(checks["offer_price"].extra_pages, [32])
+        self.assertEqual(checks["competition_ratio"].unknown_ids, ["p31-000000000000"])
+        self.assertEqual(checks["competition_ratio"].problems, ["unknown_source_id"])
+
+    def test_same_id_repetition_is_distinct_from_ambiguous_chunks_on_one_page(self):
+        checks = {}
+        metric = self.analysis.competition_ratio
+        first, = metric.source_ids
+        metric.source_ids.append(first)
+        self.assertEqual(self.validate(citation_checks=checks).issues, {})
+        check = checks["competition_ratio"]
+        self.assertEqual(check.matched_pages, [31])
+        self.assertEqual(check.problems, [])
+
+        other = source_id(self.analysis.receipt_no, 31, "다른 표")
+        self.lookup["evidence"].append({**self.pages[31], "text": "다른 표", "source_id": other})
+        metric.source_ids.append(other)
+        self.assertEqual(check.source_ids, [first, first])
+        self.assertEqual(self.validate(citation_checks=checks).issues, {"competition_ratio": "insufficient_evidence"})
+        self.assertEqual(checks["competition_ratio"].ambiguous_pages, [31])
+        self.assertEqual(checks["competition_ratio"].problems, ["ambiguous_page"])
+
+    def test_citation_pages_come_from_reference_and_authenticated_sources(self):
+        self.analysis.competition_ratio = self.analysis.commitment_ratio = None
+        self.reference["offer_price"]["page"] = 78
+        checks = {}
+        self.analysis.offer_price.source_ids = ["p78-123456789abc"]
+        self.validate(citation_checks=checks)
+        price = checks["offer_price"]
+        self.assertEqual(list(checks), ["offer_price"])
+        self.assertEqual(price.required_pages, [78])
+        self.assertEqual(price.matched_pages, [])
+        self.assertEqual(price.missing_pages, [78])
+        self.assertEqual(price.unavailable_pages, [78])
+        self.assertEqual(price.problems, ["unknown_source_id", "missing_page", "unavailable_page"])
+
+    def test_citations_are_unchecked_when_target_or_reference_is_missing(self):
+        for inputs in ({"target": None}, {"reference": None}, {"reference": self.target}):
+            with self.subTest(inputs=inputs):
+                checks = {}
+                self.validate(**inputs, citation_checks=checks)
+                self.assertEqual(checks["offer_price"].source_ids, self.analysis.offer_price.source_ids)
+                self.assertTrue(all(c.required_pages is None and not c.problems for c in checks.values()))
 
     def test_duplicate_price_rows_are_ambiguous_even_when_one_matches(self):
         self.change_page(30, "주당 확정공모가액", "주당 확정공모가액 20,000원\n주당 확정공모가액")
@@ -194,6 +243,9 @@ class FilingValidationTests(TestCase):
                 "retrieved_at": "2026-12-28T10:00:00+09:00"}
         previous = {**self.target, "evidence": [item]}
         self.lookup["evidence"] = [self.pages[33]]
-        self.assertEqual(self.validate(previous=previous).verified, self.analysis)
+        checks = {}
+        self.assertEqual(self.validate(previous=previous, citation_checks=checks).verified, self.analysis)
+        self.assertEqual(checks["commitment_ratio"].matched_pages, [32, 33])
+        self.assertEqual(checks["commitment_ratio"].problems, [])
         item["receipt_no"] = "20261030999999"
         self.assertEqual(self.validate(previous=previous).issues, {"commitment_ratio": "insufficient_evidence"})

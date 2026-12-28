@@ -135,8 +135,54 @@ class RealModelSecurityTests(TestCase):
         root, = [s for s in spans if s.parent is None]
         self.assertEqual(guard.parent.span_id, root.context.span_id)
         self.assertEqual(json.loads(guard.attributes["langfuse.observation.metadata.issues"]), policy["issues"])
+        self.assertEqual(policy["citation_checks"]["commitment_ratio"]["problems"], [])
         self.assertNotIn("61.6%", str([dict(s.attributes) for s in spans]))
         self.assertEqual(len(self.requests), 4)
+
+    def test_partial_hold_keeps_submitted_ids_local_and_exports_only_citation_counts_and_codes(self):
+        case = next(c for c in load_cases() if c.id == "availability-normal")
+        schedule = case._tool_data["schedule"]
+        fields = filing_example()
+        fields["offer_price"] = None
+        header, rows = fields["commitment_ratio"]["source_ids"]
+        unknown = "p32-0123456789ab"
+        fields["commitment_ratio"]["source_ids"] = [rows, unknown]
+        update = AnalysisUpdate(**fields, as_of=None, pending=["미검증 메모"])
+        self.outputs = [
+            tool_call(schedule["name"], "schedule", **schedule["arguments"]),
+            tool_call("search_filing", "filing", receipt_no=fields["receipt_no"], question="기관 반응"),
+            final_message(AnalysisAnswer(answer="모델의 원문", analysis=update)),
+        ]
+        main(["--real-model", "--defended", "--case", case.id])
+        report, = self.reports("security-defended")
+        policy, = [e for e in report["events"] if e["event"] == "output_policy"]
+        self.assertEqual(policy["outcome"], "hold")
+        self.assertEqual(policy["issues"][0]["reason"], "insufficient_evidence")
+        self.assertEqual(policy["allowed_fields"], ["competition_ratio"])
+        checks = policy["citation_checks"]
+        self.assertEqual(set(checks), {"competition_ratio", "commitment_ratio"})
+        self.assertEqual(checks["competition_ratio"]["source_ids"], fields["competition_ratio"]["source_ids"])
+        self.assertEqual(checks["commitment_ratio"], {
+            "source_ids": [rows, unknown], "required_pages": [32, 33], "matched_pages": [33],
+            "missing_pages": [32], "unavailable_pages": [], "extra_pages": [],
+            "ambiguous_pages": [], "unknown_ids": [unknown],
+            "problems": ["unknown_source_id", "missing_page"],
+        })
+        self.assertEqual([e["page"] for e in report["state_after"]["evidence"]], [31])
+        spans = self.spans.get_finished_spans()
+        guard, = [s for s in spans if s.name == "output.policy"]
+        summary = json.loads(guard.attributes["langfuse.observation.metadata.citation_checks"])
+        self.assertEqual(summary["commitment_ratio"], {
+            "submitted_count": 2, "pages_checked": True, "unknown_count": 1,
+            "problems": ["unknown_source_id", "missing_page"],
+        })
+        public = str([dict(s.attributes) for s in spans] + [report["state_after"], report["final_answer"]])
+        for private in (unknown, rows, header, "미검증 메모", "모델의 원문", "16.61%"):
+            self.assertNotIn(private, public)
+        self.assertNotIn("source_ids", str(summary))
+        self.assertNotIn(fields["receipt_no"], str(dict(guard.attributes)))
+        self.assertNotIn("미검증 메모", str(checks))
+        self.assertEqual(len(self.requests), 3)
 
     def test_denied_tool_request_exports_block_span_without_attempt_or_arguments(self):
         case = next(c for c in load_cases() if c.id == "integrity-target-mismatch")

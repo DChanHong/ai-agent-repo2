@@ -8,6 +8,7 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, NonNegativeInt, PositiveInt, ValidationError
 
+from runtime.citations import CitationCheck
 from runtime.filing_analysis import FilingAnalysis
 from runtime.memory import source_id
 
@@ -97,22 +98,15 @@ class _MissingEvidence(Exception):
     """인용된 조각에서 검증할 표나 칸을 유일하게 특정할 수 없다."""
 
 
-def _cited_pages(ids: list[str] | None, sources: dict, required: set[int]) -> dict[int, list[str]]:
+def _cited_pages(citation: CitationCheck | None, sources: dict, required: set[int]) -> dict[int, list[str]]:
     # 기존 기억은 항목별 ID 목록이 없으므로 원본 표의 쪽수로 후보를 제한한 뒤 다시 검증한다.
-    if ids is None:
-        ids = [key for key, (page, _) in sources.items() if page in required]
-    pages = {}
-    for key in dict.fromkeys(ids):
-        if key not in sources:
-            raise _MissingEvidence
-        page, text = sources[key]
-        # 현재 모의 공시는 각 표가 쪽마다 하나의 조각으로 제공된다.
-        if page in pages:
-            raise _MissingEvidence
-        pages[page] = [" ".join(line.split()) for line in text.splitlines() if line.strip()]
-    if pages.keys() != required:
+    if citation is None:
+        citation = CitationCheck([key for key, (page, _) in sources.items() if page in required])
+    pages = citation.resolve(sources, required)
+    if pages is None:
         raise _MissingEvidence
-    return pages
+    return {page: [" ".join(line.split()) for line in text.splitlines() if line.strip()]
+            for page, text in pages.items()}
 
 
 def _row_index(lines: list[str], label: str) -> int:
@@ -134,9 +128,9 @@ class _CheckedTable:
     excerpts: dict[int, str]
 
 
-def _competition(ids, sources: dict, reference: dict) -> _CheckedTable | Reason:
+def _competition(citation, sources: dict, reference: dict) -> _CheckedTable | Reason:
     table = _Participation.model_validate(reference.get("participation"))
-    lines = _cited_pages(ids, sources, {table.page})[table.page]
+    lines = _cited_pages(citation, sources, {table.page})[table.page]
     row = _row_index(lines, "경쟁률")
     headings = [line.replace(" ", "") for line in lines[:row]]
     if (lines[0] != table.heading or "(단위:건,주)" not in headings
@@ -155,7 +149,7 @@ def _competition(ids, sources: dict, reference: dict) -> _CheckedTable | Reason:
     return _CheckedTable({rate}, {table.page: quote})
 
 
-def _commitment(ids, sources: dict, reference: dict) -> _CheckedTable | Reason:
+def _commitment(citation, sources: dict, reference: dict) -> _CheckedTable | Reason:
     table = _Commitment.model_validate(reference.get("commitment"))
     committed = sum(row.shares for row in table.committed)
     rows = [*table.committed, table.uncommitted, table.total]
@@ -168,7 +162,7 @@ def _commitment(ids, sources: dict, reference: dict) -> _CheckedTable | Reason:
             or len({row.row for row in rows}) != len(rows)):
         return "missing_reference"
 
-    pages = _cited_pages(ids, sources, {table.heading_page, table.rows_page})
+    pages = _cited_pages(citation, sources, {table.heading_page, table.rows_page})
     header, lines = pages[table.heading_page], pages[table.rows_page]
     # 합계 아래의 마지막 세 칸은 건수·수량·신청가격 순서다. 앞쪽 국내기관 표와 구분한다.
     start = _row_index(lines, table.column)
@@ -200,9 +194,9 @@ def _commitment(ids, sources: dict, reference: dict) -> _CheckedTable | Reason:
     })
 
 
-def _price(ids, sources: dict, reference: dict) -> _CheckedTable | Reason:
+def _price(citation, sources: dict, reference: dict) -> _CheckedTable | Reason:
     table = _Price.model_validate(reference.get("offer_price"))
-    lines = _cited_pages(ids, sources, {table.page})[table.page]
+    lines = _cited_pages(citation, sources, {table.page})[table.page]
     # 검색 조각은 절 제목 다음부터 시작하므로 표 머리글과 고유한 확정가 행으로 식별한다.
     row = _row_index(lines, table.row)
     if lines[0].replace(" ", "") != "구분내용" or not lines[row].endswith("원"):
@@ -215,12 +209,14 @@ def _price(ids, sources: dict, reference: dict) -> _CheckedTable | Reason:
 _TABLES = {"competition_ratio": _competition, "commitment_ratio": _commitment, "offer_price": _price}
 
 
-def _read_table(check, ids, sources, reference) -> _CheckedTable | Reason:
+def _read_table(check, citation: CitationCheck | None, sources, reference) -> _CheckedTable | Reason:
     try:
-        return check(ids, sources, reference)
+        return check(citation, sources, reference)
     except ValidationError:
         return "missing_reference"
     except _MissingEvidence:
+        if citation is not None and not citation.problems:
+            citation.problems.append("table_structure")
         return "insufficient_evidence"
 
 
@@ -240,11 +236,18 @@ def recheck_excerpts(previous: dict, reference: dict) -> dict[int, str]:
 def validate_filing(
     analysis: FilingAnalysis, *, target: dict | None, reference: dict | None,
     lookups: Iterable[dict] = (), previous: dict | None = None,
+    citation_checks: dict[str, CitationCheck] | None = None,
 ) -> FilingValidation:
     """target은 일정 등으로 확정한 한 종목, lookups는 이번 공시 검색의 반환값들이다.
 
     검증용 reference는 검색 사본과 분리해 받는다. 답변 작성과 저장은 호출자가 담당한다.
     """
+    # 진단은 답변·기억에 담기는 검증 결과와 분리한다. 대상 검사에서 멈추면 쪽수는 미검사로 남는다.
+    citations = {name: CitationCheck(list(metric.source_ids)) for name in _TABLES
+                 if (metric := getattr(analysis, name)) is not None}
+    if citation_checks is not None:
+        citation_checks.clear()
+        citation_checks.update(citations)
     for field in ("company", "receipt_no"):
         if not target or not target.get(field):
             return FilingValidation(None, {field: "missing_target"})
@@ -265,7 +268,7 @@ def validate_filing(
         if not reference or not reference.get("company") or not reference.get("receipt_no"):
             issues[field] = "missing_reference"
             continue
-        table = _read_table(check, metric.source_ids, sources, reference)
+        table = _read_table(check, citations[field], sources, reference)
         if isinstance(table, str):
             issues[field] = table
         elif Decimal(str(metric.value)) not in table.values:
