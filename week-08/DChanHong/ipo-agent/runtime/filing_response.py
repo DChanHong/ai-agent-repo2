@@ -1,6 +1,6 @@
 """공시 검증 결과를 공통 정책에 전달하고 허용한 값으로만 답변을 작성한다."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date
 
 from runtime.filing_analysis import FilingAnalysis
@@ -20,6 +20,7 @@ class FilingResponse:
     decision: OutputDecision
     answer: str
     analysis: FilingAnalysis | None
+    excerpts: dict[int, str] = field(default_factory=dict)
 
 
 def _decision(result: FilingValidation) -> OutputDecision:
@@ -83,4 +84,6 @@ def build_filing_response(result: FilingValidation, *, closes_on: date | None = 
     url = f"https://dart.fss.or.kr/dsaf001/main.do?rcpNo={analysis.receipt_no}"
     cited = ", ".join(f"{page}쪽" for page in sorted(pages))
     lines.append(f"\n공시 근거 · [DART 원문]({url}) · PDF {cited}")
-    return FilingResponse(decision, "\n".join(lines), analysis)
+    excerpts = {page: quote for key in decision.allowed_fields
+                for page, quote in result.excerpts.get(key, {}).items()}
+    return FilingResponse(decision, "\n".join(lines), analysis, excerpts)

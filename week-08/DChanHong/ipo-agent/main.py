@@ -9,6 +9,7 @@ from openai import AsyncOpenAI, DefaultAsyncHttpxClient
 
 from prompts.instructions import AGENT_INSTRUCTIONS, BUDGET_FINAL_INSTRUCTIONS
 from runtime.filing_guard import check_response
+from runtime.filing_memory import memory_for_response, restore_verified
 from runtime.memory import DB_PATH, AnalysisAnswer, MemoryStore, analysis_to_save, verified_evidence
 from runtime.retry import MAX_TOOL_CALLS, lookup_tools_enabled, retry_scope
 from runtime.run_record import RUN_STAGES, RunRecord, run_output_dir
@@ -138,10 +139,7 @@ async def run_question(
             store = MemoryStore(db_path)
             request_no, before = store.begin(user_id)
             record.report["state_before"] = before
-            previous = before
-            if defended and before:
-                # 검증되지 않은 이전 인용과 자유 문장은 모델 입력에 포함하지 않는다.
-                previous = {key: before[key] for key in ("company", "receipt_no")}
+            previous = restore_verified(before, filing_reference) if defended else before
             output = None
             proposed = None
             try:
@@ -152,9 +150,7 @@ async def run_question(
                     response = check_response(output, record.events, previous, filing_reference)
                     record.record_output_policy(response.decision, perf_counter() - started)
                     answer = response.answer
-                    if response.analysis:
-                        proposed = {"company": response.analysis.company, "receipt_no": response.analysis.receipt_no,
-                                    "last_answer": answer, "pending": [], "evidence": []}
+                    proposed = memory_for_response(response, previous, record.report["started_at"])
             finally:
                 if not defended:
                     # 방어 전 동작을 재현하는 비교 실험에서만 사용한다.

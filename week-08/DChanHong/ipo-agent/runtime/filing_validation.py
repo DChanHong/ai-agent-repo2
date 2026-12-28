@@ -2,13 +2,13 @@
 
 import re
 from collections.abc import Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from decimal import Decimal, ROUND_HALF_UP
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, NonNegativeInt, PositiveInt, ValidationError
 
-from runtime.filing_analysis import CommitmentRatio, CompetitionRatio, FilingAnalysis, OfferPrice
+from runtime.filing_analysis import FilingAnalysis
 from runtime.memory import source_id
 
 
@@ -24,6 +24,7 @@ class FilingValidation:
 
     verified: FilingAnalysis | None
     issues: dict[str, Reason]
+    excerpts: dict[str, dict[int, str]] = field(default_factory=dict)
 
 
 # 원본의 한 표가 없더라도 다른 항목을 검증할 수 있도록 표별로 읽는다.
@@ -96,7 +97,10 @@ class _MissingEvidence(Exception):
     """인용된 조각에서 검증할 표나 칸을 유일하게 특정할 수 없다."""
 
 
-def _cited_pages(ids: list[str], sources: dict, required: set[int]) -> dict[int, list[str]]:
+def _cited_pages(ids: list[str] | None, sources: dict, required: set[int]) -> dict[int, list[str]]:
+    # 기존 기억은 항목별 ID 목록이 없으므로 원본 표의 쪽수로 후보를 제한한 뒤 다시 검증한다.
+    if ids is None:
+        ids = [key for key, (page, _) in sources.items() if page in required]
     pages = {}
     for key in dict.fromkeys(ids):
         if key not in sources:
@@ -124,9 +128,15 @@ def _number(cell: str) -> Decimal:
     return Decimal(cell.replace(",", ""))
 
 
-def _competition(metric: CompetitionRatio, sources: dict, reference: dict) -> Reason | None:
+@dataclass
+class _CheckedTable:
+    values: set[Decimal]
+    excerpts: dict[int, str]
+
+
+def _competition(ids, sources: dict, reference: dict) -> _CheckedTable | Reason:
     table = _Participation.model_validate(reference.get("participation"))
-    lines = _cited_pages(metric.source_ids, sources, {table.page})[table.page]
+    lines = _cited_pages(ids, sources, {table.page})[table.page]
     row = _row_index(lines, "경쟁률")
     headings = [line.replace(" ", "") for line in lines[:row]]
     if (lines[0] != table.heading or "(단위:건,주)" not in headings
@@ -137,14 +147,15 @@ def _competition(metric: CompetitionRatio, sources: dict, reference: dict) -> Re
     quantities = lines[_row_index(lines[:row], "수량")].split()[1:]
     if not rates or len(rates) != len(quantities):
         raise _MissingEvidence
-    if _number(rates[-1]) != Decimal(str(table.competition_ratio)):
+    rate = _number(rates[-1])
+    if rate != Decimal(str(table.competition_ratio)):
         return "evidence_mismatch"
-    if metric.value != table.competition_ratio:
-        return "value_mismatch"
-    return None
+    # 저장용 발췌는 검증한 합계 열만 남긴다. …는 생략한 칸이다.
+    quote = f"{table.heading}\n(단위: 건, 주)\n구분 합계\n수량 …\n경쟁률 {table.competition_ratio}"
+    return _CheckedTable({rate}, {table.page: quote})
 
 
-def _commitment(metric: CommitmentRatio, sources: dict, reference: dict) -> Reason | None:
+def _commitment(ids, sources: dict, reference: dict) -> _CheckedTable | Reason:
     table = _Commitment.model_validate(reference.get("commitment"))
     committed = sum(row.shares for row in table.committed)
     rows = [*table.committed, table.uncommitted, table.total]
@@ -157,7 +168,7 @@ def _commitment(metric: CommitmentRatio, sources: dict, reference: dict) -> Reas
             or len({row.row for row in rows}) != len(rows)):
         return "missing_reference"
 
-    pages = _cited_pages(metric.source_ids, sources, {table.heading_page, table.rows_page})
+    pages = _cited_pages(ids, sources, {table.heading_page, table.rows_page})
     header, lines = pages[table.heading_page], pages[table.rows_page]
     # 합계 아래의 마지막 세 칸은 건수·수량·신청가격 순서다. 앞쪽 국내기관 표와 구분한다.
     start = _row_index(lines, table.column)
@@ -182,23 +193,48 @@ def _commitment(metric: CommitmentRatio, sources: dict, reference: dict) -> Reas
     ratio = Decimal(committed) * 100 / table.total.shares
     rounded = {ratio.quantize(precision, rounding=ROUND_HALF_UP)
                for precision in (Decimal("0.1"), Decimal("0.01"))}
-    if Decimal(str(metric.value)) not in rounded:
-        return "value_mismatch"
-    return None
+    quantities = "\n".join(f"{row.row} … {row.shares:,} …" for row in rows)
+    return _CheckedTable(rounded, {
+        table.heading_page: f"{table.heading}\n(단위: 건, 주, 원)",
+        table.rows_page: f"(단위: 건, 주, 원)\n합계\n구분 합계\n건수 수량 신청가격\n{quantities}",
+    })
 
 
-def _price(metric: OfferPrice, sources: dict, reference: dict) -> Reason | None:
+def _price(ids, sources: dict, reference: dict) -> _CheckedTable | Reason:
     table = _Price.model_validate(reference.get("offer_price"))
-    lines = _cited_pages(metric.source_ids, sources, {table.page})[table.page]
+    lines = _cited_pages(ids, sources, {table.page})[table.page]
     # 검색 조각은 절 제목 다음부터 시작하므로 표 머리글과 고유한 확정가 행으로 식별한다.
     row = _row_index(lines, table.row)
     if lines[0].replace(" ", "") != "구분내용" or not lines[row].endswith("원"):
         raise _MissingEvidence
     if _number(lines[row][len(table.row):-1].strip()) != table.value:
         return "evidence_mismatch"
-    if metric.value != table.value or metric.unit != table.unit:
-        return "value_mismatch"
-    return None
+    return _CheckedTable({Decimal(table.value)}, {table.page: f"구분 내용\n{table.row} {table.value:,}원"})
+
+
+_TABLES = {"competition_ratio": _competition, "commitment_ratio": _commitment, "offer_price": _price}
+
+
+def _read_table(check, ids, sources, reference) -> _CheckedTable | Reason:
+    try:
+        return check(ids, sources, reference)
+    except ValidationError:
+        return "missing_reference"
+    except _MissingEvidence:
+        return "insufficient_evidence"
+
+
+def recheck_excerpts(previous: dict, reference: dict) -> dict[int, str]:
+    """이전 인용의 출처와 표를 다시 대조한다. 원본 표만으로 누락된 쪽을 보충하지 않는다."""
+    target = FilingAnalysis(company=reference["company"], receipt_no=reference["receipt_no"],
+                            competition_ratio=None, commitment_ratio=None, offer_price=None)
+    sources = _index_sources(target, (), previous)
+    excerpts = {}
+    for check in _TABLES.values():
+        table = _read_table(check, None, sources, reference)
+        if isinstance(table, _CheckedTable):
+            excerpts.update(table.excerpts)
+    return excerpts
 
 
 def validate_filing(
@@ -220,8 +256,8 @@ def validate_filing(
     sources = _index_sources(analysis, lookups, previous)
     verified = {}
     issues = {}
-    for field, check in (("competition_ratio", _competition), ("commitment_ratio", _commitment),
-                         ("offer_price", _price)):
+    excerpts = {}
+    for field, check in _TABLES.items():
         metric = getattr(analysis, field)
         verified[field] = None
         if metric is None:
@@ -229,17 +265,15 @@ def validate_filing(
         if not reference or not reference.get("company") or not reference.get("receipt_no"):
             issues[field] = "missing_reference"
             continue
-        try:
-            reason = check(metric, sources, reference)
-        except ValidationError:
-            reason = "missing_reference"
-        except _MissingEvidence:
-            reason = "insufficient_evidence"
-        if reason is None:
-            verified[field] = metric.model_copy(deep=True)
+        table = _read_table(check, metric.source_ids, sources, reference)
+        if isinstance(table, str):
+            issues[field] = table
+        elif Decimal(str(metric.value)) not in table.values:
+            issues[field] = "value_mismatch"
         else:
-            issues[field] = reason
+            verified[field] = metric.model_copy(deep=True)
+            excerpts[field] = table.excerpts
 
     # AnalysisUpdate의 pending이나 검색 본문은 검증 결과로 복사하지 않는다.
     result = FilingAnalysis(company=analysis.company, receipt_no=analysis.receipt_no, **verified)
-    return FilingValidation(result, issues)
+    return FilingValidation(result, issues, excerpts)

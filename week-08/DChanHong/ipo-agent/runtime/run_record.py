@@ -31,7 +31,7 @@ SOURCE_FILES = (
     "main.py", "prompts/__init__.py", "prompts/instructions.py",
     "runtime/__init__.py", "runtime/run_record.py", "runtime/call_cost.py", "runtime/filing_analysis.py",
     "runtime/filing_validation.py", "runtime/output_policy.py", "runtime/filing_response.py", "runtime/filing_guard.py",
-    "runtime/memory.py", "runtime/retry.py", "runtime/tracing.py",
+    "runtime/memory.py", "runtime/filing_memory.py", "runtime/retry.py", "runtime/tracing.py",
     "tools/__init__.py", "tools/kis.py", "tools/subscription_schedule.py", "tools/filing_index.py",
     ".python-version", "pyproject.toml", "uv.lock",
 )
