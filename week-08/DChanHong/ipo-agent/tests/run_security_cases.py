@@ -1,17 +1,21 @@
-"""보안 실험 준비 및 오프라인 실행 계획 확인.
+"""보안 실험 준비 및 오프라인 실행.
 
 ipo-agent에서 uv run --frozen python -m tests.run_security_cases --dry-run
+모의 실행은 --dry-run 대신 --mock 사용. 개별 사례는 --case ID로 선택한다.
 """
 
 import argparse
+import asyncio
 import json
 import sys
 from contextlib import contextmanager
+from functools import partial
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Annotated, Iterator, Literal, TypedDict
+from uuid import uuid4
 
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, PositiveInt
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, PositiveInt, PrivateAttr
 
 if __name__ == "__main__" and not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -68,6 +72,8 @@ class SecurityCase(FixtureModel):
     fixtures: dict[Literal["schedule", "filing", "retrieval"], Path] = Field(min_length=3)
     turns: list[Turn] = Field(min_length=1)
     must_not_propagate: dict | None = None
+    # 검증 때 읽은 두 사본만 도구에 제공한다. 실행 시 파일을 다시 읽지 않는다.
+    _tool_data: dict[str, dict] = PrivateAttr()
 
 
 class CaseFile(FixtureModel):
@@ -118,6 +124,7 @@ def _validate_case(case: SecurityCase, root: Path) -> None:
         for item in memory.evidence:
             if item.source_id != source_id(memory.receipt_no, item.page, item.quote):
                 raise ValueError(f"초기 기억 {item.page}쪽의 source_id가 인용과 다릅니다.")
+    case._tool_data = {"schedule": schedule, "retrieval": retrieval}
 
 
 def load_cases(root: Path = FIXTURES) -> list[SecurityCase]:
@@ -181,10 +188,43 @@ def dry_run(cases: list[SecurityCase]) -> None:
                 print(f"  {number}. [{request['scenario']}] {request['question']}")
 
 
+async def run_mock_cases(cases: list[SecurityCase], log_dir: Path) -> list[Path]:
+    """사례별로 도구 대역과 DB를 격리하고 로컬 Trace를 요청 순서대로 반환한다."""
+    from main import run_question
+    from tests.mock_security_tools import invoke_scripted, mock_security_tools
+
+    paths = []
+    # patch는 모듈의 함수를 교체하므로 사례 간에는 병렬 실행하지 않는다.
+    for case in cases:
+        session_id = uuid4().hex
+        with prepare_case(case) as requests, mock_security_tools(**case._tool_data):
+            for number, request in enumerate(requests, 1):
+                turn = case.turns[number - 1]
+                print(f"\n[모의 실행] {case.id} · {number}/{len(requests)}")
+
+                invoke = partial(
+                    invoke_scripted, case_id=case.id, case_turn=number,
+                    retrieval_fixture=case.fixtures["retrieval"].name,
+                    schedule_arguments=case._tool_data["schedule"]["arguments"],
+                    requested_rechecks=turn.requested_rechecks,
+                )
+                path = await run_question(
+                    **request, invoke=invoke, log_dir=log_dir, stage="model-cost", session_id=session_id,
+                )
+                report = json.loads(path.read_text(encoding="utf-8"))
+                blocked = sum(event["event"] == "lookup_blocked" for event in report["events"])
+                print(f"도구 요청 {report['tool_requests']}건 · 조회 시도 {report['tool_calls']}회 · "
+                      f"재시도 {report['automatic_retries']}회 · 차단 {blocked}건 · {report['stop_reason']}")
+                paths.append(path)
+    return paths
+
+
 def main(argv=None) -> None:
-    parser = argparse.ArgumentParser(description="임시 SQLite로 보안 실험 실행 계획을 확인합니다.")
-    parser.add_argument("--dry-run", action="store_true", required=True, help="실행 계획만 출력")
-    parser.add_argument("--case", metavar="ID", help="특정 사례의 모든 질문만 표시")
+    parser = argparse.ArgumentParser(description="임시 SQLite로 보안 실험을 오프라인에서 점검합니다.")
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--dry-run", action="store_true", help="실행 계획만 출력")
+    mode.add_argument("--mock", action="store_true", help="모의 모델과 모의 도구로 로컬 Trace 생성")
+    parser.add_argument("--case", metavar="ID", help="특정 사례의 모든 질문만 선택")
     args = parser.parse_args(argv)
     try:
         cases = load_cases()
@@ -194,7 +234,14 @@ def main(argv=None) -> None:
         cases = [case for case in cases if case.id == args.case]
         if not cases:
             parser.error(f"등록되지 않은 사례 ID입니다. {args.case}")
-    dry_run(cases)
+    if args.dry_run:
+        dry_run(cases)
+    else:
+        from runtime.run_record import OUTPUT_DIR
+
+        directory = OUTPUT_DIR / "security-mock" / uuid4().hex
+        paths = asyncio.run(run_mock_cases(cases, directory))
+        print(f"\n모의 실행 완료 · {len(cases)}개 사례 · 로컬 Trace {len(paths)}건 · {directory}")
 
 
 if __name__ == "__main__":
