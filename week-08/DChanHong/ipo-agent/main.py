@@ -1,10 +1,9 @@
 import argparse
 import asyncio
 import json
-import re
 from time import perf_counter
 
-from agents import Agent, ModelSettings, OpenAIProvider, OpenAIResponsesModel, RunConfig, Runner
+from agents import Agent, ModelSettings, OpenAIProvider, RunConfig, Runner
 from openai import AsyncOpenAI, DefaultAsyncHttpxClient
 
 from prompts.instructions import AGENT_INSTRUCTIONS, BUDGET_FINAL_INSTRUCTIONS
@@ -17,7 +16,8 @@ from tools.subscription_schedule import find_subscription_candidates
 
 
 MODEL = "gpt-6-luna"
-LOOKUP_MODEL_SETTINGS = ModelSettings(
+STANDARD_SETTINGS = ModelSettings(
+    verbosity="low",
     preserve_raw_usage=True,
     extra_args={"service_tier": "default"},
 )
@@ -29,49 +29,6 @@ EXPECTATIONS = {
     "first-timeout": "첫 일정 조회에 타임아웃을 주입하고 이후 실제 복구 여부를 관찰한다.",
     "persistent-timeout": "모든 일정 조회에 타임아웃을 주입해 중단 이유와 최종 답변을 확인한다.",
 }
-
-
-def settings_for_model_call(stage: str, settings: ModelSettings) -> ModelSettings:
-    if stage == "model-cost" and settings.tool_choice == "required":
-        return settings.resolve(LOOKUP_MODEL_SETTINGS)
-    return settings
-
-
-def requires_lookup(record):
-    question = record.report["request"]
-    if record.report["state_before"] or "청약" not in question:
-        return False
-    # 기간과 청약 일정 조회 의도가 모두 명시된 새 요청에만 적용한다.
-    period = re.search(r"\d+\s*(?:월|일)|\d{4}-\d{2}-\d{2}|(?:이번|다음|지난)\s*(?:주|달)|오늘|내일", question)
-    intent = re.search(r"골라|찾아|보여|알려|조회해|뽑아|나열", question)
-    target = re.search(r"마감|일정|종목|공모주|청약\s*(?:목록|중|가능)", question)
-    if not (period and intent and target) or re.search(r"방법|조회하지|검색하지|조회\s*없이|검색\s*없이", question):
-        return False
-    completed_tools = [event for event in record.events if event["event"] == "tool_call"]
-    if not completed_tools:
-        return True
-    if len(completed_tools) != 1:
-        return False
-    schedule = completed_tools[0]
-    if schedule["name"] != find_subscription_candidates.name or schedule["status"] != "completed":
-        return False
-    candidates = schedule["result"]["candidates"]
-    needs_filing = re.search(r"기관\s*(?:반응|경쟁률)|수요\s*예측|의무\s*보유|확정\s*공모가", question)
-    return bool(needs_filing and len(candidates) == 1 and candidates[0].get("receipt_no"))
-
-
-class ModelCostResponsesModel(OpenAIResponsesModel):
-    def __init__(self, client, record):
-        super().__init__(MODEL, client)
-        self.record = record
-
-    async def get_response(self, system_instructions, input, model_settings, tools, *args, **kwargs):
-        if tools and model_settings.tool_choice in (None, "auto") and requires_lookup(self.record):
-            model_settings = model_settings.resolve(ModelSettings(tool_choice="required"))
-        settings = settings_for_model_call(self.record.report["stage"], model_settings)
-        if settings.tool_choice != "required":
-            settings = settings.resolve(ModelSettings(verbosity="low", extra_args={"service_tier": "default"}))
-        return await super().get_response(system_instructions, input, settings, tools, *args, **kwargs)
 
 
 def agent_instructions(context, agent):
@@ -151,7 +108,7 @@ async def invoke_agent(inputs, record):
                 prompt_cache_options={"mode": "explicit"},
             )
         elif record.report["stage"] == "model-cost":
-            config.model = ModelCostResponsesModel(client, record)
+            config.model_settings = STANDARD_SETTINGS
         result = await Runner.run(agent, inputs, max_turns=MAX_TURNS, hooks=record, run_config=config,
                                   context=record.report["stage"])
         return result.final_output_as(AnalysisAnswer, raise_if_incorrect_type=True)
