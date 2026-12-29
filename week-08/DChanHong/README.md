@@ -2,10 +2,7 @@
 
 ## 1. Security for AI 개념 조사
 
-- [ ] **TODO 1.** 신뢰 경계(Trust Boundary)와 직접·간접 Prompt Injection 및 Jailbreaking의 차이
-- [ ] **TODO 2.** 시스템 프롬프트, Guardrail, 권한 검사, 승인 및 Sandbox의 역할과 한계
-- [ ] **TODO 3.** 모델의 거절과 실제 실행 차단의 차이 및 정상 입력에 대한 오탐 검증 방법
-- [ ] **TODO 4.** 학습·RAG 데이터 오염, 모델 공급망 취약점 및 모델 정렬(SFT·RLHF·DPO)의 한계
+**이론 정리** : [THEORY.md](./THEORY.md)
 
 ## 2. 에이전트 보안 설계 및 검증
 
