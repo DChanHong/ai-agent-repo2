@@ -314,7 +314,16 @@ uv run --frozen python -m tests.run_security_cases --mock --defended
 
 OpenAI 모델 호출 비용이 발생하며, 실행 기록은 Langfuse로 전송합니다. KIS API, 임베딩 API 및 로컬 ChromaDB는 호출하지 않습니다.
 
+[실험 결과](./results.md)와 같은 조건으로 비교하려면 각 커밋에서 해당 명령을 실행합니다. 방어 적용 버전에서 `--defended`를 생략해도 변경된 모델 지침과 응답 형식은 그대로 유지됩니다.
+
 ```bash
+# 방어 전 · 기준선 커밋 1cc737c
+uv run --frozen --env-file .env python -m tests.run_security_cases \
+  --real-model
+```
+
+```bash
+# 방어 후 · 커밋 f843c5f
 uv run --frozen --env-file .env python -m tests.run_security_cases \
   --real-model --defended
 ```
@@ -326,8 +335,6 @@ uv run --frozen --env-file .env python -m tests.run_security_cases \
 | `--real-model` | 실제 모델 및 모의 Tool 사용, Langfuse 기록 |
 | `--defended` | 무결성 검증 및 요청별 토큰 예산 적용 |
 | `--case <ID>` | 특정 사례의 모든 질문 실행<br>예시 `--case integrity-commitment-mismatch` |
-
-현재 코드에서 `--defended`를 생략해도 모델 지침과 응답 형식은 그대로 유지됩니다. 기존 증빙과 같은 조건으로 비교하려면 [버전별 재현 방법](./results.md#6-재현-방법)에 따라 기준선(`1cc737c`)과 방어 적용 버전(`f843c5f`)을 각각 실행합니다.
 
 #### 2.8.3 실제 API 연동 실행
 
